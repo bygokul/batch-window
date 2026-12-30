@@ -71,6 +71,52 @@ class BatchingTests(unittest.TestCase):
                 with self.subTest(rows=rows), self.assertRaises(ValueError):
                     read_trace(path)
 
+    def test_mixed_trace_reproduces_readme(self):
+        jobs = read_trace(HERE / "examples/mixed.csv")
+        expected = [(1, 87.256, 390.0, 0.0), (8, 142.864, 316.4, 80.3),
+                    (2, 40.920, 516.5, 39.7)]
+        report = sweep(jobs, [8, 2, 8], [0, 0], 100)
+        self.assertEqual([(r["size"], r["p95_ms"], round(r["requests_per_s"], 1),
+                           round(r["padding_pct"], 1)) for r in report["results"]], expected)
+        self.assertEqual(report["best"]["size"], 2)
+        strict = sweep(jobs, [8, 2], [0], 40)
+        self.assertIsNone(strict["best"])
+        self.assertEqual(strict["results"], report["results"])
+
+    def test_tie_favors_smaller_cap_regardless_of_order(self):
+        jobs = [Request(0, 1), Request(0, 1)]
+        for caps in ([2, 4], [4, 2, 4]):
+            self.assertEqual(sweep(jobs, caps, [0], 10)["best"]["size"], 2)
+
+    def test_cli_multiple_caps_before_path(self):
+        cmd = [sys.executable, "batch_window.py", "--size", "8,2", "examples/mixed.csv",
+               "--wait", "5", "0", "--budget", "100", "--json"]
+        report = json.loads(subprocess.check_output(cmd, cwd=HERE))
+        self.assertEqual([(r["size"], r["wait_ms"]) for r in report["results"]],
+                         [(1, 0), (8, 5), (8, 0), (2, 5), (2, 0)])
+        self.assertEqual(report["best"]["size"], 2)
+
+    def test_cli_marks_only_the_winning_row(self):
+        cmd = [sys.executable, "batch_window.py", "examples/mixed.csv",
+               "--size", "8,2", "--wait", "0", "--budget"]
+        for budget, expected in [("100", ["2"]), ("40", [])]:
+            text = subprocess.check_output([*cmd, budget], cwd=HERE, text=True)
+            rows = [line.split() for line in text.splitlines() if line.startswith("*")]
+            # The legend also starts with an asterisk.
+            self.assertEqual([row[1] for row in rows if row[1].isdigit()], expected)
+
+    def test_help_explains_wait_argument_order(self):
+        cmd = [sys.executable, "batch_window.py", "--help"]
+        text = subprocess.check_output(cmd, cwd=HERE, text=True)
+        self.assertIn("put the trace path before --wait", " ".join(text.split()))
+
+    def test_cli_rejects_bad_caps(self):
+        for caps in ("2,", "2,0", "2,-1", "2,abc"):
+            cmd = [sys.executable, "batch_window.py", "examples/mixed.csv", "--size", caps]
+            result = subprocess.run(cmd, cwd=HERE, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"batch caps", result.stderr)
+
     def test_cli_report(self):
         command = [sys.executable, "batch_window.py", "examples/bursts.csv", "--json"]
         report = json.loads(subprocess.check_output(command, cwd=HERE))

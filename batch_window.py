@@ -91,22 +91,35 @@ def measure(trace: list[Request], size: int, wait_ms: int) -> Result:
                   1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded)
 
 
-def sweep(trace: list[Request], size: int, waits: list[int], budget: int) -> dict:
-    policies = [(1, 0)] + [(size, w) for w in waits]
+def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget: int) -> dict:
+    sizes = [size] if isinstance(size, int) else size
+    policies = [(1, 0)] + [(n, w) for n in sizes for w in waits]
     results = [measure(trace, n, w) for n, w in dict.fromkeys(policies)]
     eligible = [r for r in results if r.p95_ms <= budget]
-    best = max(eligible, key=lambda r: (r.requests_per_s, -r.p95_ms, -r.wait_ms),
+    best = max(eligible, key=lambda r: (r.requests_per_s, -r.p95_ms, -r.wait_ms, -r.size),
                default=None)
     return {"requests": len(trace), "budget_ms": budget,
             "results": [asdict(r) for r in results],
             "best": asdict(best) if best else None}
 
 
+def parse_sizes(value: str) -> list[int]:
+    try:
+        sizes = [int(part) for part in value.split(",")]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected batch caps such as 2,4,8") from exc
+    if min(sizes) < 1:
+        raise argparse.ArgumentTypeError("batch caps must be positive")
+    return sizes
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
-    parser.add_argument("--size", type=int, default=8)
-    parser.add_argument("--wait", type=int, nargs="+", default=[0, 1, 2, 4, 8])
+    parser.add_argument("--size", type=parse_sizes, default=[8], metavar="N[,N...]",
+                        help="batch caps to compare, e.g. 2,4,8 (default: 8)")
+    parser.add_argument("--wait", type=int, nargs="+", default=[0, 1, 2, 4, 8],
+                        help="wait times in ms (put the trace path before --wait)")
     parser.add_argument("--budget", type=int, default=20, help="p95 target in ms")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()

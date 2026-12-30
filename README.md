@@ -1,12 +1,11 @@
 # Batch Window
 
-How long should an inference worker wait for a bigger batch? Replay the same arrivals with different wait times and see what happens to tail latency, throughput and wasted padding.
+How long should an inference worker wait for a bigger batch? Replay the same arrivals with different batch sizes and wait times and see what happens to tail latency, throughput and wasted padding.
 
-The most interesting example takes about ten seconds to try. Run it twice with different batch caps.
+Try two batch caps on the same trace. In each run the worker can start immediately. Which one can keep p95 latency under 100 ms?
 
 ```sh
-python3 batch_window.py examples/mixed.csv --size 8 --budget 100
-python3 batch_window.py examples/mixed.csv --size 2 --budget 100
+python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100
 ```
 
 Python 3.10 or later is enough. No packages, models or GPU required.
@@ -21,7 +20,7 @@ In this synthetic trace, one request in every eight is much longer than its neig
 | Up to 8, no wait | 142.864 ms | 316.4 | 80.3% |
 | Up to 2, no wait | 40.920 ms | 516.5 | 39.7% |
 
-Try the same commands with `examples/bursts.csv`. The arrival times are identical. Only the lengths change.
+Try the same command with `examples/bursts.csv`. The arrival times are identical. Only the lengths change.
 
 These figures come from the simulator. They describe a deliberately simple cost model and say nothing about the speed of a particular GPU.
 
@@ -41,7 +40,9 @@ python3 batch_window.py examples/bursts.csv --size 4 --wait 0 2 5 --budget 10 --
 python3 -m unittest -v
 ```
 
-Each run includes a single-request baseline. The star marks the highest measured throughput that meets your p95 budget. Ties favor lower p95, then a shorter wait. When nothing qualifies, the JSON field `best` is null.
+Use commas between batch caps and spaces between wait times. Each cap runs with each wait time. The table includes the one-at-a-time baseline and shows each distinct pair once, even when it misses the budget.
+
+The star marks the highest throughput among the tested settings that meet your p95 budget. Ties favor lower p95, then a shorter wait, then a smaller cap. When nothing qualifies, the JSON field `best` is null.
 
 ## What the clock measures
 
