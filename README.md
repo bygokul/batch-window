@@ -40,12 +40,26 @@ These figures come from the simulator. They describe a deliberately simple cost 
 
 Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order.
 
+### How the last request can change the winner
+
+Save these three requests as `trace.csv` in the project directory.
+
 ```csv
 at_ms,tokens
-0,64
-0,128
-3,32
+0,400
+0,400
+5,400
 ```
+
+```sh
+python3 batch_window.py trace.csv --size 2 --wait 1 --budget 10
+```
+
+Cap 2 gets the star. Change only the last row to `6,400` and rerun. Now the one-at-a-time baseline wins. Both settings still meet the budget. Their p95 values stay at 4.4 ms for cap 2 and 6.4 ms for the baseline. With just three requests, p95 is the maximum latency.
+
+Throughput depends on when the worker finishes the whole trace. With cap 2, the last request waits 1 ms for a partner that never arrives. Cap 2 finishes at 9.2 ms on the first trace and 10.2 ms on the second. The baseline stays busy until 9.6 ms either way. Try `--wait 0 1` on both traces. Cap 2 with zero wait wins both.
+
+### Compare more settings
 
 ```sh
 python3 batch_window.py examples/bursts.csv --size 4 --wait 0 2 5 --budget 10 --json
