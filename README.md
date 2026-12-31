@@ -2,13 +2,17 @@
 
 How long should an inference worker wait for a bigger batch? Replay the same arrivals with different batch sizes and wait times and see what happens to tail latency, throughput and wasted padding.
 
-Try two batch caps on the same trace. In each run the worker can start immediately. Which one can keep p95 latency under 100 ms?
+## Quickstart
+
+Use Git and Python 3.10 or later. The simulator runs locally with the Python standard library. You don't need a model or GPU.
 
 ```sh
+git clone https://github.com/bygokul/batch-window.git
+cd batch-window
 python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100
 ```
 
-Python 3.10 or later is enough. No packages, models or GPU required.
+Look for the star beside cap **2**. It has the highest throughput within the 100 ms p95 latency budget. Cap 8 misses the budget. The first row shows the one-request baseline.
 
 ## When smaller batches win
 
@@ -20,13 +24,21 @@ In this synthetic trace, one request in every eight is much longer than its neig
 | Up to 8, no wait | 142.864 ms | 316.4 | 80.3% |
 | Up to 2, no wait | 40.920 ms | 516.5 | 39.7% |
 
-Try the same command with `examples/bursts.csv`. The arrival times are identical. Only the lengths change.
+## When larger batches win
+
+Keep the arrivals, batch caps and latency budget the same. Change only the request lengths.
+
+```sh
+python3 batch_window.py examples/bursts.csv --size 8,2 --wait 0 --budget 100
+```
+
+Now both caps meet the budget. Cap **8** has higher throughput and lower p95 latency (5.112 ms versus 6.920 ms for cap 2). Cap 8 uses more padding (18.2% versus 10.0%), but the worker starts 30 batches instead of 40. On this trace, the time saved starting fewer batches outweighs the cost of the extra padding.
 
 These figures come from the simulator. They describe a deliberately simple cost model and say nothing about the speed of a particular GPU.
 
 ## Bring a trace
 
-Use a CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order.
+Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order.
 
 ```csv
 at_ms,tokens

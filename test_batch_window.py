@@ -63,6 +63,12 @@ class BatchingTests(unittest.TestCase):
                 self.assertLessEqual(batch.start_us, max(free, deadline))
                 free = batch.end_us
 
+    def test_utf8_bom_before_csv_header(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "trace.csv")
+            path.write_bytes(b"\xef\xbb\xbfat_ms,tokens\r\n0,64\r\n")
+            self.assertEqual(read_trace(path), [Request(0, 64)])
+
     def test_bad_traces(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "bad.csv")
@@ -82,6 +88,16 @@ class BatchingTests(unittest.TestCase):
         strict = sweep(jobs, [8, 2], [0], 40)
         self.assertIsNone(strict["best"])
         self.assertEqual(strict["results"], report["results"])
+
+    def test_request_lengths_reverse_the_preferred_cap(self):
+        mixed = read_trace(HERE / "examples/mixed.csv")
+        bursts = read_trace(HERE / "examples/bursts.csv")
+        self.assertEqual([r.at_ms for r in mixed], [r.at_ms for r in bursts])
+        for jobs, winner, other in ((mixed, 2, 8), (bursts, 8, 2)):
+            report = sweep(jobs, [8, 2], [0], 100)
+            self.assertEqual(report["best"]["size"], winner)
+            p95 = {r["size"]: r["p95_ms"] for r in report["results"]}
+            self.assertLess(p95[winner], p95[other])
 
     def test_tie_favors_smaller_cap_regardless_of_order(self):
         jobs = [Request(0, 1), Request(0, 1)]

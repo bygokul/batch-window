@@ -22,7 +22,7 @@ class Batch:
 
 
 def read_trace(path: Path) -> list[Request]:
-    with path.open(newline="", encoding="utf-8") as stream:
+    with path.open(newline="", encoding="utf-8-sig") as stream:
         rows = csv.reader(stream)
         if next(rows, None) != ["at_ms", "tokens"]:
             raise ValueError("expected a CSV header of at_ms,tokens")
