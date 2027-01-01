@@ -38,7 +38,7 @@ These figures come from the simulator. They describe a deliberately simple cost 
 
 ## Bring a trace
 
-Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order.
+Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order. Malformed quoting, such as an unclosed quote or a space after a closing quote, is rejected.
 
 ### How the last request can change the winner
 

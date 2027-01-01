@@ -77,6 +77,30 @@ class BatchingTests(unittest.TestCase):
                 with self.subTest(rows=rows), self.assertRaises(ValueError):
                     read_trace(path)
 
+    def test_cli_csv_quoting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "trace.csv")
+            cmd = [sys.executable, "batch_window.py", str(path), "--json"]
+            path.write_bytes(b"at_ms,tokens\n0,32\n")
+            expected = json.loads(subprocess.check_output(cmd, cwd=HERE))
+            for source in (b'"at_ms","tokens"\r\n"0","32"\r\n',
+                           b'\xef\xbb\xbf"at_ms","tokens"\r\n"0","32"'):
+                with self.subTest(valid=source):
+                    path.write_bytes(source)
+                    self.assertEqual(json.loads(subprocess.check_output(cmd, cwd=HERE)), expected)
+
+            for source in (b'"at_"ms,tokens\n0,32\n',
+                           b'at_ms,tokens\n0,16\n0,"32',
+                           b'at_ms,tokens\n0,16\n0,"32\n',
+                           b'at_ms,tokens\n0,16\n0,"3"2\n',
+                           b'at_ms,tokens\n0,16\n"0" ,32\n'):
+                with self.subTest(invalid=source):
+                    path.write_bytes(source)
+                    result = subprocess.run(cmd, cwd=HERE, capture_output=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(b"error:", result.stderr)
+
     def test_mixed_trace_reproduces_readme(self):
         jobs = read_trace(HERE / "examples/mixed.csv")
         expected = [(1, 87.256, 390.0, 0.0), (8, 142.864, 316.4, 80.3),
