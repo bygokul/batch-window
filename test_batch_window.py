@@ -434,5 +434,60 @@ class BatchingTests(unittest.TestCase):
             self.assertIn(b"wait_ms nonnegative", result.stderr)
 
 
+class CostModelTests(unittest.TestCase):
+    JOBS = [Request(0, 100), Request(1, 50)]
+
+    def cli(self, *flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp, "two.csv")
+            trace.write_text("at_ms,tokens\n0,100\n1,50\n")
+            return subprocess.run([sys.executable, HERE / "batch_window.py", trace, "--size=2",
+                                   "--wait=1", "--budget=4", *flags], capture_output=True, text=True)
+
+    def test_manual_oracle_and_break_even(self):
+        for size, wait, spans in ((1, 0, [(0, 1100), (1100, 1700)]), (2, 1, [(1000, 3100)])):
+            batches = replay(self.JOBS, size, wait, cost_us=(100, 10))
+            self.assertEqual([(b.start_us, b.end_us) for b in batches], spans)
+        self.assertEqual(measure(self.JOBS, 2, 1, cost_us=(100, 10)).p95_ms, 3.1)
+        for cost, cap in ((None, 2), ((100, 10), 1), ((1150, 3), 1), ((1151, 3), 2)):
+            with self.subTest(cost=cost):
+                self.assertEqual(sweep(self.JOBS, 2, [1], 4, cost_us=cost)["best"]["size"], cap)
+
+    def test_model_reported_only_when_selected(self):
+        plain = sweep(self.JOBS, 2, [1], 4)
+        self.assertEqual(list(plain), ["requests", "budget_ms", "results", "best"])
+        chosen = sweep(self.JOBS, 2, [1], 4, cost_us=(2000, 3))
+        self.assertEqual(chosen.pop("cost_us"), {"per_batch": 2000, "per_padded_token": 3})
+        self.assertEqual(chosen, plain)
+
+    def test_cli_applies_and_labels_every_scenario(self):
+        flags = ("--cost-us=100,10", "--spacing-scale=1,2")
+        self.assertEqual(self.cli(*flags).stdout.count("100 us per batch + 10 us per padded token"), 2)
+        got = json.loads(self.cli(*flags, "--json").stdout)["scenarios"]
+        self.assertEqual([s["cost_us"] for s in got], [{"per_batch": 100, "per_padded_token": 10}] * 2)
+        self.assertEqual([[r["p95_ms"] for r in s["results"]] for s in got], [[1.1, 3.1], [1.1, 2.1]])
+
+    def test_cost_changes_existing_trace_winner_and_budget_margin(self):
+        trace = read_trace(HERE / "examples/mixed.csv")
+        cheap = sweep(trace, [8, 2], [0], 100, cost_us=(2000, 1), explain_p95=True)
+        self.assertEqual(cheap["best"]["size"], 8)
+        self.assertEqual(cheap["best"]["p95_request"]["budget_margin_us"], 93512)
+        expensive = sweep(trace, [8, 2], [0], 100, cost_us=(2000, 6))
+        self.assertIsNone(expensive["best"])
+
+    def test_programmatic_costs_require_positive_integer_microseconds(self):
+        for cost in ((True, 3), (1, 1.5), (0, 1), (3, -1)):
+            with self.subTest(cost=cost), self.assertRaisesRegex(ValueError, "positive integers"):
+                replay(self.JOBS, 2, 1, cost_us=cost)
+
+    def test_bad_cost_exits_2(self):
+        for bad in ("", "100", "1,2,3", "a,3", "1.5,3", "0,3", "100,0", "-1,3", "9" * 400 + ",3"):
+            with self.subTest(bad=bad[:9]):
+                done = self.cli("--cost-us=" + bad)
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertIn("error:", done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

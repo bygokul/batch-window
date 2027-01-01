@@ -43,10 +43,14 @@ def read_trace(path: Path) -> list[Request]:
         return trace
 
 
-def replay(trace: list[Request], size: int, wait_ms: int) -> list[Batch]:
+def replay(trace: list[Request], size: int, wait_ms: int,
+           *, cost_us: tuple[int, int] | None = None) -> list[Batch]:
     """FIFO with a timer measured from the oldest unserved arrival."""
     if size < 1 or wait_ms < 0:
         raise ValueError("size must be positive and wait_ms nonnegative")
+    base_us, token_us = (2000, 3) if cost_us is None else cost_us
+    if type(base_us) is not int or type(token_us) is not int or min(base_us, token_us) < 1:
+        raise ValueError("service costs must be positive integers")
     batches = []
     free_us = 0
     first = 0
@@ -63,7 +67,7 @@ def replay(trace: list[Request], size: int, wait_ms: int) -> list[Batch]:
             end += 1
         members = tuple(trace[first:end])
         padded_tokens = len(members) * max(r.tokens for r in members)
-        free_us = start + 2000 + 3 * padded_tokens
+        free_us = start + base_us + token_us * padded_tokens
         batches.append(Batch(start, free_us, members))
         first = end
     return batches
@@ -104,10 +108,11 @@ def _p95_request(batches: list[Batch], latency_us: int, tie_offset: int) -> dict
 
 
 def _measure(trace: list[Request], size: int, wait_ms: int,
-             *, explain_p95: bool = False) -> tuple[Result, int, dict | None]:
+             *, explain_p95: bool = False,
+             cost_us: tuple[int, int] | None = None) -> tuple[Result, int, dict | None]:
     if not trace:
         raise ValueError("a measurement needs at least one request")
-    batches = replay(trace, size, wait_ms)
+    batches = replay(trace, size, wait_ms, cost_us=cost_us)
     latency = sorted(b.end_us - r.at_ms * 1000 for b in batches for r in b.requests)
     rank = (95 * len(latency) - 1) // 100
     p95 = latency[rank]
@@ -121,18 +126,19 @@ def _measure(trace: list[Request], size: int, wait_ms: int,
                    1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded), p95, example)
 
 
-def measure(trace: list[Request], size: int, wait_ms: int) -> Result:
-    return _measure(trace, size, wait_ms)[0]
+def measure(trace: list[Request], size: int, wait_ms: int,
+            *, cost_us: tuple[int, int] | None = None) -> Result:
+    return _measure(trace, size, wait_ms, cost_us=cost_us)[0]
 
 
 def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget: int,
-          *, explain_p95: bool = False) -> dict:
+          *, explain_p95: bool = False, cost_us: tuple[int, int] | None = None) -> dict:
     sizes = [size] if isinstance(size, int) else size
     policies = [(1, 0)] + [(n, w) for n in sizes for w in waits]
     rows = []
     eligible = []
     for n, w in dict.fromkeys(policies):
-        result, p95_us, example = _measure(trace, n, w, explain_p95=explain_p95)
+        result, p95_us, example = _measure(trace, n, w, explain_p95=explain_p95, cost_us=cost_us)
         row = asdict(result)
         margin_us = 1000 * budget - p95_us
         if example is not None:
@@ -142,7 +148,11 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
             eligible.append(row)
     best = max(eligible, key=lambda r: (r["requests_per_s"], -r["p95_ms"], -r["wait_ms"],
                                        -r["size"]), default=None)
-    return {"requests": len(trace), "budget_ms": budget, "results": rows, "best": dict(best) if best else None}
+    report = {"requests": len(trace), "budget_ms": budget, "results": rows,
+              "best": dict(best) if best else None}
+    if cost_us is not None:
+        report["cost_us"] = {"per_batch": cost_us[0], "per_padded_token": cost_us[1]}
+    return report
 
 
 def scale_trace(trace: list[Request], factor: Fraction) -> list[Request]:
@@ -154,6 +164,14 @@ def scale_trace(trace: list[Request], factor: Fraction) -> list[Request]:
     origin = trace[0].at_ms
     return [Request(origin + (r.at_ms - origin) * factor.numerator // factor.denominator,
                     r.tokens) for r in trace]
+
+
+def parse_cost_us(value: str) -> tuple[int, int]:
+    try:
+        base, per_token = map(int, value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected two integer costs such as 2000,3") from exc
+    return base, per_token
 
 
 def parse_sizes(value: str) -> list[int]:
@@ -178,6 +196,9 @@ def parse_spacing_scales(value: str) -> list[Fraction]:
 
 def print_report(report: dict) -> None:
     print(f"{report['requests']} requests | simulated | p95 budget {report['budget_ms']} ms")
+    if "cost_us" in report:
+        print("hypothetical service cost: {per_batch} us per batch + "
+              "{per_padded_token} us per padded token".format(**report["cost_us"]))
     print("  cap   wait  batches   p95 ms    req/s   padding")
     for r in report["results"]:
         mark = "*" if r == report["best"] else " "
@@ -207,6 +228,8 @@ def main() -> None:
     parser.add_argument("--budget", type=int, default=20, help="p95 target in ms")
     parser.add_argument("--spacing-scale", type=parse_spacing_scales, metavar="F[,F...]",
                         help="arrival-spacing multipliers, e.g. 1/2,1,2 (>1 stretches arrivals)")
+    parser.add_argument("--cost-us", type=parse_cost_us, metavar="BASE,PER_TOKEN",
+                        help="assumed positive integer microseconds per batch and per padded token")
     parser.add_argument("--explain-p95", action="store_true",
                         help="show the actual nearest-rank p95 request for each policy")
     parser.add_argument("--json", action="store_true")
@@ -215,16 +238,20 @@ def main() -> None:
         parser.error("budget must be positive")
     try:
         trace = read_trace(args.trace)
+
+        def run(requests: list[Request]) -> dict:
+            return sweep(requests, args.size, args.wait, args.budget,
+                         explain_p95=args.explain_p95, cost_us=args.cost_us)
+
         if args.spacing_scale is None:
-            report = sweep(trace, args.size, args.wait, args.budget, explain_p95=args.explain_p95)
+            report = run(trace)
         else:
             report = {"scenarios": [
                 {"spacing_scale": str(factor),
-                 **sweep(scale_trace(trace, factor), args.size, args.wait, args.budget,
-                         explain_p95=args.explain_p95)}
+                 **run(scale_trace(trace, factor))}
                 for factor in args.spacing_scale
             ]}
-    except (OSError, ValueError, csv.Error) as exc:
+    except (OSError, ValueError, OverflowError, csv.Error) as exc:
         parser.error(str(exc))
     if args.json:
         print(json.dumps(report, indent=2))

@@ -36,6 +36,35 @@ Now both caps meet the budget. Cap **8** has higher throughput and lower p95 lat
 
 These figures come from the simulator. They describe a deliberately simple cost model and say nothing about the speed of a particular GPU.
 
+## How much does the assumed cost matter?
+
+Repeat the quickstart with the same arrivals, token counts, policies and budget.
+Keep the fixed cost at 2,000 microseconds per batch and change only the cost
+per padded token.
+
+```sh
+python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100 --cost-us 2000,1
+python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100 --cost-us 2000,6
+```
+
+| Assumed µs per padded token | Cap 2 p95 | Cap 8 p95 | Selected cap |
+| ---: | ---: | ---: | --- |
+| 1 | 7.496 ms | 6.488 ms | 8 |
+| 3 (default) | 40.920 ms | 142.864 ms | 2 |
+| 6 | 114.840 ms | 376.296 ms | None |
+
+At 1 µs per padded token, cap 8 narrowly leads cap 2 on throughput
+(680.9 vs 675.1 requests/s). At 6 µs, even the lowest p95 exceeds the
+100 ms budget. Changing service time can also change which requests are
+queued together, so the padding percentage can move.
+
+`--cost-us BASE,PER_TOKEN` takes two positive integers in microseconds.
+Every batch costs `BASE + PER_TOKEN × batch_size × longest_request_tokens`.
+The same pair applies to the one-request baseline and every spacing scenario.
+With this option, each JSON report includes `cost_us` with `per_batch` and
+`per_padded_token`. Omit it to keep the original output. These are hypothetical
+simulation inputs. They do not measure hardware.
+
 ## When arrival spacing changes the winner
 
 Keep the request lengths, their order, the worker, the tested policies and the budget fixed. Only compress or stretch the time between arrivals in the mixed trace.
@@ -148,6 +177,6 @@ The star marks the highest throughput among the tested settings that meet your p
 
 One FIFO worker starts when the batch fills or the oldest request reaches its deadline, whichever comes first. If the worker is busy, the clock keeps running. A zero wait still batches requests that are already queued.
 
-A batch takes 2,000 microseconds plus 3 microseconds per padded token. All requests in it finish together. The p95 is the nearest-rank latency from arrival to completion. Throughput counts completed requests from the first arrival to the last completion, including idle time. A short trace can exaggerate end effects.
+By default a batch takes 2,000 microseconds plus 3 microseconds per padded token. All requests in it finish together. The p95 is the nearest-rank latency from arrival to completion. Throughput counts completed requests from the first arrival to the last completion, including idle time. A short trace can exaggerate end effects.
 
 The model covers a single padded inference pass. It leaves out network time, streaming decode, KV caches and concurrent workers.
