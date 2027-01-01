@@ -112,6 +112,8 @@ def _measure(trace: list[Request], size: int, wait_ms: int,
     rank = (95 * len(latency) - 1) // 100
     p95 = latency[rank]
     example = _p95_request(batches, p95, rank - latency.index(p95)) if explain_p95 else None
+    if example is not None:
+        example["same_latency_count"] = latency.count(p95)
     elapsed = batches[-1].end_us - 1000 * trace[0].at_ms
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
@@ -184,11 +186,12 @@ def print_report(report: dict) -> None:
     print("* highest throughput within budget" if report["best"]
           else "No configuration met this latency budget.")
     if "p95_request" in report["results"][0]:
-        print("\np95 request per policy (times in ms)")
-        print("  cap   wait  request  earlier wait  batch wait   service    margin  batch")
+        print("\np95 request per policy (times in ms; same p95 counts exact latency "
+              "matches, including shown request)")
+        print("  cap   wait  request  same p95  earlier wait  batch wait   service    margin  batch")
         for r in report["results"]:
             p = r["p95_request"]
-            print(f"{r['size']:5} {r['wait_ms']:5}ms {p['position']:7} "
+            print(f"{r['size']:5} {r['wait_ms']:5}ms {p['position']:7} {p['same_latency_count']:9} "
                   f"{p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
                   f"{p['service_us']/1000:9.3f} {p['budget_margin_us']/1000:+9.3f}  "
                   f"{p['batch_size']} x {p['batch_max_tokens']} tokens")

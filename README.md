@@ -74,22 +74,31 @@ python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100 --ex
 For each policy (including those that miss the budget), the report shows the
 request's position in the input data, its wait behind earlier batches, the
 additional wait before its own batch starts, the batch's service time and the
-signed remaining p95 budget.
+signed remaining p95 budget. Same p95 counts the requests in that policy's
+replay whose total latency exactly equals its p95, including the request shown.
 
-| Cap | Request | Earlier wait | Batch wait | Service | Margin | Batch |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 76 | 85.064 ms | 0.000 ms | 2.192 ms | +12.744 ms | 1 × 64 |
-| 8 | 77 | 139.712 ms | 0.000 ms | 3.152 ms | -42.864 ms | 4 × 96 |
-| 2 | 76 | 32.776 ms | 0.000 ms | 8.144 ms | +59.080 ms | 2 × 1024 |
+| Cap | Request | Same p95 | Earlier wait | Batch wait | Service | Margin | Batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 76 | 1 | 85.064 ms | 0.000 ms | 2.192 ms | +12.744 ms | 1 × 64 |
+| 8 | 77 | 1 | 139.712 ms | 0.000 ms | 3.152 ms | -42.864 ms | 4 × 96 |
+| 2 | 76 | 2 | 32.776 ms | 0.000 ms | 8.144 ms | +59.080 ms | 2 × 1024 |
 
 The cap 8 observation waits longer behind earlier batches, even though its
 own service is shorter than cap 2's. Cap 2's p95 request shares its batch
 with a 1024-token request. The example describes **one request per policy**,
 not independent p95s of queue and service time or a general diagnosis.
 
+Equal total latencies can have different breakdowns. For example, replay
+`0,1200` and `5,1000` under the one-at-a-time baseline: both requests take
+5.600 ms. The first spends all of it in service; the second waits 0.600 ms
+before 5.000 ms of service. Row 2 is shown with a count of 2. A count of 1
+means the p95 latency is unique, not that the request is typical.
+
 With `--json`, each result and the winning result (if any) include a
 `p95_request` object. `position` is the 1-based data row, excluding the CSV
-header; tied latencies are ordered by that position. `arrival_ms` reflects
+header; tied latencies are ordered by that position. `same_latency_count`
+counts all requests matching p95 in exact integer microseconds, including
+the selected request. `arrival_ms` reflects
 the scenario's scaled arrival if applicable. `worker_wait_us` (the earlier
 wait column) measures
 time from arrival until preceding batches finish (zero if none are pending);

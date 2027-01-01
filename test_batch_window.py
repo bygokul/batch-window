@@ -172,12 +172,12 @@ class BatchingTests(unittest.TestCase):
         self.assertEqual(baseline["p95_request"], {
             "position": 4, "arrival_ms": 5, "batch_size": 1, "batch_max_tokens": 1000,
             "worker_wait_us": 1090, "batch_wait_us": 0, "service_us": 5000,
-            "budget_margin_us": 3910,
+            "budget_margin_us": 3910, "same_latency_count": 1,
         })
         self.assertEqual(cap_two["p95_request"], {
             "position": 3, "arrival_ms": 1, "batch_size": 2, "batch_max_tokens": 1000,
             "worker_wait_us": 1060, "batch_wait_us": 2940, "service_us": 8000,
-            "budget_margin_us": -2000,
+            "budget_margin_us": -2000, "same_latency_count": 1,
         })
         self.assertEqual(explained["best"], baseline)
         for row in explained["results"]:
@@ -191,23 +191,68 @@ class BatchingTests(unittest.TestCase):
         # Sorted latencies decrease in arrival order. Rank 19 of 20 is job 2.
         jobs = [Request(i * 10, 20 - i) for i in range(20)]
         detail = sweep(jobs, 1, [0], 3, explain_p95=True)["best"]["p95_request"]
-        self.assertEqual((detail["position"], detail["arrival_ms"], detail["service_us"]),
-                         (2, 10, 2057))
+        self.assertEqual((detail["position"], detail["arrival_ms"], detail["service_us"],
+                          detail["same_latency_count"]), (2, 10, 2057, 1))
         self.assertEqual(sweep(jobs[:-1], 1, [0], 3, explain_p95=True)["best"]
                          ["p95_request"]["position"], 1)
         tied = [Request(i * 10, 100) for i in range(20)]
-        self.assertEqual(sweep(tied, 1, [0], 3, explain_p95=True)["best"]
-                         ["p95_request"]["position"], 19)
+        detail = sweep(tied, 1, [0], 3, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["same_latency_count"]), (19, 20))
+        detail = sweep(tied[:1], 1, [0], 3, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["same_latency_count"]), (1, 1))
         # The tied group starts partway up the ranking.
         jobs = [Request(i * 10, 200 if i == 0 else 100 if i in (2, 8, 14) else 10)
                 for i in range(20)]
-        self.assertEqual(sweep(jobs, 1, [0], 3, explain_p95=True)["best"]
-                         ["p95_request"]["position"], 15)
+        detail = sweep(jobs, 1, [0], 3, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["same_latency_count"]), (15, 3))
         # Identical requests are still separate observations; rank 2 is job 2.
         jobs = [Request(0, 100)] * 2
         detail = sweep(jobs, 2, [0], 3, explain_p95=True)["best"]["p95_request"]
-        self.assertEqual((detail["position"], detail["batch_size"], detail["service_us"]),
-                         (2, 2, 2600))
+        self.assertEqual((detail["position"], detail["batch_size"], detail["service_us"],
+                          detail["same_latency_count"]), (2, 2, 2600, 2))
+
+    def test_p95_same_latency_count_includes_different_breakdowns(self):
+        # Both rows tie in each policy, with different queue and service times.
+        jobs = [Request(0, 1200), Request(5, 1000)]
+        for budget in (10, 5):
+            with self.subTest(budget=budget):
+                report = sweep(jobs, 2, [1], budget, explain_p95=True)
+                baseline, cap_two = report["results"]
+                for row, p95, earlier_wait in ((baseline, 5.6, 600), (cap_two, 6.6, 1600)):
+                    detail = row["p95_request"]
+                    self.assertEqual((row["p95_ms"], detail["position"],
+                                      detail["same_latency_count"]), (p95, 2, 2))
+                    self.assertEqual((detail["worker_wait_us"], detail["batch_wait_us"],
+                                      detail["service_us"]), (earlier_wait, 0, 5000))
+                self.assertEqual(report["best"], baseline if budget == 10 else None)
+        # In the baseline, row 1 has no wait and all 5600 us is service.
+        first, second = replay(jobs, 1, 0)
+        self.assertEqual((first.start_us, first.end_us, second.start_us, second.end_us),
+                         (0, 5600, 5600, 10600))
+        # Stretching the arrivals removes the tie; the first row is now p95.
+        spaced = sweep(scale_trace(jobs, Fraction(2)), 2, [1], 10, explain_p95=True)
+        for row in spaced["results"]:
+            detail = row["p95_request"]
+            self.assertEqual((detail["position"], detail["same_latency_count"]), (1, 1))
+
+    def test_p95_same_latency_count_includes_rows_after_selected_rank(self):
+        # Rank 38 of 40 lies inside a nine-request group, not at its end.
+        jobs = [Request(i * 10, tokens) for i, tokens in
+                enumerate([100] * 30 + [1000] * 9 + [1200])]
+        detail = sweep(jobs, 1, [0], 10, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["same_latency_count"]), (38, 9))
+
+    def test_p95_same_latency_count_uses_exact_integer_latencies(self):
+        tokens = 10**18
+        low = 2000 + 3 * tokens
+        high = low + 3
+        # Adjacent exact service times collapse to the same float in milliseconds.
+        self.assertEqual(low / 1000, high / 1000)
+        budget = low // 1000 + 1
+        jobs = [Request(0, tokens), Request(budget, tokens + 1)]
+        detail = sweep(jobs, 1, [0], budget, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["service_us"],
+                          detail["same_latency_count"]), (2, high, 1))
 
     def test_p95_request_budget_margin_is_exact_at_boundary(self):
         for tokens, margin in ((999, 3), (1000, 0), (1001, -3)):
@@ -259,13 +304,13 @@ class BatchingTests(unittest.TestCase):
                         self.assertEqual([s["results"][1]["p95_request"] for s in scenarios], [
                             {"position": 3, "arrival_ms": 11, "batch_size": 2,
                              "batch_max_tokens": 1000, "worker_wait_us": 2060,
-                             "batch_wait_us": 0, "service_us": 8000, "budget_margin_us": -60},
+                             "batch_wait_us": 0, "service_us": 8000, "budget_margin_us": -60, "same_latency_count": 1},
                             {"position": 3, "arrival_ms": 12, "batch_size": 2,
                              "batch_max_tokens": 1000, "worker_wait_us": 1060,
-                             "batch_wait_us": 2940, "service_us": 8000, "budget_margin_us": -2000},
+                             "batch_wait_us": 2940, "service_us": 8000, "budget_margin_us": -2000, "same_latency_count": 1},
                             {"position": 3, "arrival_ms": 13, "batch_size": 2,
                              "batch_max_tokens": 1000, "worker_wait_us": 60,
-                             "batch_wait_us": 7940, "service_us": 8000, "budget_margin_us": -6000},
+                             "batch_wait_us": 7940, "service_us": 8000, "budget_margin_us": -6000, "same_latency_count": 1},
                         ])
                     else:
                         self.assertEqual(without_details(explained), original)
@@ -282,8 +327,11 @@ class BatchingTests(unittest.TestCase):
                 self.assertEqual("No configuration met this latency budget." in output,
                                  not winner)
                 self.assertIn("p95 request", output.lower())
-                self.assertIn(f"2 0ms 76 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
+                self.assertIn("same p95 counts exact latency matches, including shown request",
+                              output)
+                self.assertIn(f"2 0ms 76 2 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
                               " ".join(output.split()))
+                self.assertIn("8 0ms 77 1 139.712 0.000 3.152", " ".join(output.split()))
         for options in (["--size", "0"], ["--wait", "-1"], ["--spacing-scale", "0"]):
             original = subprocess.run(
                 [*command, "100", *options, "--json"], cwd=HERE, capture_output=True)
