@@ -165,6 +165,145 @@ class BatchingTests(unittest.TestCase):
         self.assertEqual(report["best"]["wait_ms"], 0)
         self.assertEqual(report["best"]["p95_ms"], 5.112)
 
+    def test_p95_request_explains_queue_and_service(self):
+        jobs = [Request(0, 10), Request(0, 10), Request(1, 10), Request(5, 1000)]
+        explained = sweep(jobs, 2, [8], 10, explain_p95=True)
+        baseline, cap_two = explained["results"]
+        self.assertEqual(baseline["p95_request"], {
+            "position": 4, "arrival_ms": 5, "batch_size": 1, "batch_max_tokens": 1000,
+            "worker_wait_us": 1090, "batch_wait_us": 0, "service_us": 5000,
+            "budget_margin_us": 3910,
+        })
+        self.assertEqual(cap_two["p95_request"], {
+            "position": 3, "arrival_ms": 1, "batch_size": 2, "batch_max_tokens": 1000,
+            "worker_wait_us": 1060, "batch_wait_us": 2940, "service_us": 8000,
+            "budget_margin_us": -2000,
+        })
+        self.assertEqual(explained["best"], baseline)
+        for row in explained["results"]:
+            detail = row["p95_request"]
+            total = sum(detail[field] for field in
+                        ("worker_wait_us", "batch_wait_us", "service_us"))
+            self.assertEqual(total / 1000, row["p95_ms"])
+            self.assertEqual(detail["budget_margin_us"], 10000 - total)
+
+    def test_p95_request_uses_rank_not_maximum_and_breaks_ties_by_position(self):
+        # Sorted latencies decrease in arrival order. Rank 19 of 20 is job 2.
+        jobs = [Request(i * 10, 20 - i) for i in range(20)]
+        detail = sweep(jobs, 1, [0], 3, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["arrival_ms"], detail["service_us"]),
+                         (2, 10, 2057))
+        self.assertEqual(sweep(jobs[:-1], 1, [0], 3, explain_p95=True)["best"]
+                         ["p95_request"]["position"], 1)
+        tied = [Request(i * 10, 100) for i in range(20)]
+        self.assertEqual(sweep(tied, 1, [0], 3, explain_p95=True)["best"]
+                         ["p95_request"]["position"], 19)
+        # The tied group starts partway up the ranking.
+        jobs = [Request(i * 10, 200 if i == 0 else 100 if i in (2, 8, 14) else 10)
+                for i in range(20)]
+        self.assertEqual(sweep(jobs, 1, [0], 3, explain_p95=True)["best"]
+                         ["p95_request"]["position"], 15)
+        # Identical requests are still separate observations; rank 2 is job 2.
+        jobs = [Request(0, 100)] * 2
+        detail = sweep(jobs, 2, [0], 3, explain_p95=True)["best"]["p95_request"]
+        self.assertEqual((detail["position"], detail["batch_size"], detail["service_us"]),
+                         (2, 2, 2600))
+
+    def test_p95_request_budget_margin_is_exact_at_boundary(self):
+        for tokens, margin in ((999, 3), (1000, 0), (1001, -3)):
+            with self.subTest(tokens=tokens):
+                report = sweep([Request(0, tokens)], 1, [0], 5, explain_p95=True)
+                self.assertEqual(report["results"][0]["p95_request"]["budget_margin_us"],
+                                 margin)
+                self.assertEqual(report["best"] is not None, margin >= 0)
+        # Integer microseconds still distinguish one us when float ms rounds to budget.
+        budget = 10**14
+        jobs = [Request(0, 33333333333332667)]
+        for explain in (False, True):
+            report = sweep(jobs, 1, [0], budget, explain_p95=explain)
+            self.assertIsNone(report["best"])
+            if explain:
+                self.assertEqual(report["results"][0]["p95_request"]["budget_margin_us"], -1)
+
+    def test_p95_request_idle_worker_waits_to_form_a_batch(self):
+        # Both arrivals see an idle worker; the partial batch waits 5ms.
+        jobs = [Request(0, 100), Request(9, 100)]
+        report = sweep(jobs, 2, [5], 20, explain_p95=True)
+        detail = report["results"][1]["p95_request"]
+        self.assertEqual((detail["worker_wait_us"], detail["batch_wait_us"],
+                          detail["service_us"]), (0, 5000, 2300))
+
+    def test_p95_request_cli_spacing_and_default_report_compatibility(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "trace.csv")
+            path.write_text("at_ms,tokens\n11,10\n11,10\n12,10\n16,1000\n")
+            command = [sys.executable, "batch_window.py", str(path), "--size", "2",
+                       "--wait", "8", "--budget", "10", "--json"]
+
+            def without_details(report):
+                return {**report, "results": [
+                    {k: v for k, v in row.items() if k != "p95_request"}
+                    for row in report["results"]
+                ], "best": ({k: v for k, v in report["best"].items() if k != "p95_request"}
+                            if report["best"] else None)}
+
+            for spacing in ([], ["--spacing-scale", "1/2,1,2"]):
+                with self.subTest(spacing=spacing):
+                    original = json.loads(subprocess.check_output([*command, *spacing], cwd=HERE))
+                    explained = json.loads(subprocess.check_output(
+                        [*command, *spacing, "--explain-p95"], cwd=HERE))
+                    if spacing:
+                        scenarios = explained["scenarios"]
+                        self.assertEqual([without_details(s) for s in scenarios],
+                                         original["scenarios"])
+                        self.assertEqual([s["results"][1]["p95_request"] for s in scenarios], [
+                            {"position": 3, "arrival_ms": 11, "batch_size": 2,
+                             "batch_max_tokens": 1000, "worker_wait_us": 2060,
+                             "batch_wait_us": 0, "service_us": 8000, "budget_margin_us": -60},
+                            {"position": 3, "arrival_ms": 12, "batch_size": 2,
+                             "batch_max_tokens": 1000, "worker_wait_us": 1060,
+                             "batch_wait_us": 2940, "service_us": 8000, "budget_margin_us": -2000},
+                            {"position": 3, "arrival_ms": 13, "batch_size": 2,
+                             "batch_max_tokens": 1000, "worker_wait_us": 60,
+                             "batch_wait_us": 7940, "service_us": 8000, "budget_margin_us": -6000},
+                        ])
+                    else:
+                        self.assertEqual(without_details(explained), original)
+
+    def test_p95_request_cli_text_and_invalid_options(self):
+        command = [sys.executable, "batch_window.py", "examples/mixed.csv",
+                   "--size", "8,2", "--wait", "0", "--budget"]
+        for budget, winner, margin in (("100", ["2"], "+59.080"), ("40", [], "-0.920")):
+            with self.subTest(budget=budget):
+                output = subprocess.check_output(
+                    [*command, budget, "--explain-p95"], cwd=HERE, text=True)
+                rows = [line.split() for line in output.splitlines() if line.startswith("*")]
+                self.assertEqual([row[1] for row in rows if row[1].isdigit()], winner)
+                self.assertEqual("No configuration met this latency budget." in output,
+                                 not winner)
+                self.assertIn("p95 request", output.lower())
+                self.assertIn(f"2 0ms 76 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
+                              " ".join(output.split()))
+        for options in (["--size", "0"], ["--wait", "-1"], ["--spacing-scale", "0"]):
+            original = subprocess.run(
+                [*command, "100", *options, "--json"], cwd=HERE, capture_output=True)
+            explained = subprocess.run(
+                [*command, "100", *options, "--json", "--explain-p95"], cwd=HERE,
+                capture_output=True)
+            self.assertEqual((original.returncode, explained.returncode), (2, 2))
+            self.assertEqual(explained.stdout, b"")
+            self.assertEqual(original.stderr.splitlines()[-1], explained.stderr.splitlines()[-1])
+        with tempfile.TemporaryDirectory() as folder:
+            trace = Path(folder, "trace.csv")
+            for data in ("at_ms,tokens\n", "at_ms,tokens\n0,bad\n"):
+                trace.write_text(data)
+                cmd = [sys.executable, "batch_window.py", str(trace), "--json"]
+                original = subprocess.run(cmd, cwd=HERE, capture_output=True)
+                explained = subprocess.run([*cmd, "--explain-p95"], cwd=HERE, capture_output=True)
+                self.assertEqual((original.returncode, explained.returncode), (2, 2))
+                self.assertEqual((original.stdout, explained.stdout), (b"", b""))
+                self.assertEqual(original.stderr.splitlines()[-1], explained.stderr.splitlines()[-1])
+
     def test_spacing_scales_offsets_from_nonzero_origin(self):
         jobs = [Request(11, 1), Request(12, 7), Request(13, 3), Request(13, 4), Request(17, 5)]
         original = jobs[:]

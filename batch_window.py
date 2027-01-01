@@ -79,29 +79,68 @@ class Result:
     padding_pct: float
 
 
-def measure(trace: list[Request], size: int, wait_ms: int) -> Result:
+def _p95_request(batches: list[Batch], latency_us: int, tie_offset: int) -> dict:
+    """Locate the selected latency's tie occurrence in FIFO order."""
+    position = previous_end = 0
+    for batch in batches:
+        for request in batch.requests:
+            position += 1
+            arrival = 1000 * request.at_ms
+            if batch.end_us - arrival != latency_us:
+                continue
+            if tie_offset:
+                tie_offset -= 1
+                continue
+            return {
+                "position": position, "arrival_ms": request.at_ms,
+                "batch_size": len(batch.requests),
+                "batch_max_tokens": max(r.tokens for r in batch.requests),
+                "worker_wait_us": max(0, previous_end - arrival),
+                "batch_wait_us": batch.start_us - max(previous_end, arrival),
+                "service_us": batch.end_us - batch.start_us,
+            }
+        previous_end = batch.end_us
+    raise AssertionError("p95 request not found in replay")
+
+
+def _measure(trace: list[Request], size: int, wait_ms: int,
+             *, explain_p95: bool = False) -> tuple[Result, int, dict | None]:
     if not trace:
         raise ValueError("a measurement needs at least one request")
     batches = replay(trace, size, wait_ms)
     latency = sorted(b.end_us - r.at_ms * 1000 for b in batches for r in b.requests)
-    p95 = latency[(95 * len(latency) - 1) // 100]
+    rank = (95 * len(latency) - 1) // 100
+    p95 = latency[rank]
+    example = _p95_request(batches, p95, rank - latency.index(p95)) if explain_p95 else None
     elapsed = batches[-1].end_us - 1000 * trace[0].at_ms
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
-    return Result(size, wait_ms, len(batches), p95 / 1000,
-                  1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded)
+    return (Result(size, wait_ms, len(batches), p95 / 1000,
+                   1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded), p95, example)
 
 
-def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget: int) -> dict:
+def measure(trace: list[Request], size: int, wait_ms: int) -> Result:
+    return _measure(trace, size, wait_ms)[0]
+
+
+def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget: int,
+          *, explain_p95: bool = False) -> dict:
     sizes = [size] if isinstance(size, int) else size
     policies = [(1, 0)] + [(n, w) for n in sizes for w in waits]
-    results = [measure(trace, n, w) for n, w in dict.fromkeys(policies)]
-    eligible = [r for r in results if r.p95_ms <= budget]
-    best = max(eligible, key=lambda r: (r.requests_per_s, -r.p95_ms, -r.wait_ms, -r.size),
-               default=None)
-    return {"requests": len(trace), "budget_ms": budget,
-            "results": [asdict(r) for r in results],
-            "best": asdict(best) if best else None}
+    rows = []
+    eligible = []
+    for n, w in dict.fromkeys(policies):
+        result, p95_us, example = _measure(trace, n, w, explain_p95=explain_p95)
+        row = asdict(result)
+        margin_us = 1000 * budget - p95_us
+        if example is not None:
+            row["p95_request"] = {**example, "budget_margin_us": margin_us}
+        rows.append(row)
+        if margin_us >= 0:
+            eligible.append(row)
+    best = max(eligible, key=lambda r: (r["requests_per_s"], -r["p95_ms"], -r["wait_ms"],
+                                       -r["size"]), default=None)
+    return {"requests": len(trace), "budget_ms": budget, "results": rows, "best": dict(best) if best else None}
 
 
 def scale_trace(trace: list[Request], factor: Fraction) -> list[Request]:
@@ -144,6 +183,15 @@ def print_report(report: dict) -> None:
               f"{r['p95_ms']:9.3f} {r['requests_per_s']:8.1f} {r['padding_pct']:8.1f}%")
     print("* highest throughput within budget" if report["best"]
           else "No configuration met this latency budget.")
+    if "p95_request" in report["results"][0]:
+        print("\np95 request per policy (times in ms)")
+        print("  cap   wait  request  earlier wait  batch wait   service    margin  batch")
+        for r in report["results"]:
+            p = r["p95_request"]
+            print(f"{r['size']:5} {r['wait_ms']:5}ms {p['position']:7} "
+                  f"{p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
+                  f"{p['service_us']/1000:9.3f} {p['budget_margin_us']/1000:+9.3f}  "
+                  f"{p['batch_size']} x {p['batch_max_tokens']} tokens")
 
 
 def main() -> None:
@@ -156,6 +204,8 @@ def main() -> None:
     parser.add_argument("--budget", type=int, default=20, help="p95 target in ms")
     parser.add_argument("--spacing-scale", type=parse_spacing_scales, metavar="F[,F...]",
                         help="arrival-spacing multipliers, e.g. 1/2,1,2 (>1 stretches arrivals)")
+    parser.add_argument("--explain-p95", action="store_true",
+                        help="show the actual nearest-rank p95 request for each policy")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.budget <= 0:
@@ -163,11 +213,12 @@ def main() -> None:
     try:
         trace = read_trace(args.trace)
         if args.spacing_scale is None:
-            report = sweep(trace, args.size, args.wait, args.budget)
+            report = sweep(trace, args.size, args.wait, args.budget, explain_p95=args.explain_p95)
         else:
             report = {"scenarios": [
                 {"spacing_scale": str(factor),
-                 **sweep(scale_trace(trace, factor), args.size, args.wait, args.budget)}
+                 **sweep(scale_trace(trace, factor), args.size, args.wait, args.budget,
+                         explain_p95=args.explain_p95)}
                 for factor in args.spacing_scale
             ]}
     except (OSError, ValueError, csv.Error) as exc:

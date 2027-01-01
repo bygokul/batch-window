@@ -62,6 +62,45 @@ The spacing factor is a positive number or fraction (e.g. `0.5` or `1/2`). The f
 
 The text output shows one table per factor. Add `--json` to get a `scenarios` array with each canonical `spacing_scale` string and the same fields as the default report (`requests`, `budget_ms`, `results`, `best`). Omitting `--spacing-scale` retains the original output format.
 
+## Inspect the request at p95
+
+The table says which policies qualify, but not how an individual request reached
+the budget. Add one flag to inspect the request at the nearest-rank p95:
+
+```sh
+python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 --budget 100 --explain-p95
+```
+
+For each policy (including those that miss the budget), the report shows the
+request's position in the input data, its wait behind earlier batches, the
+additional wait before its own batch starts, the batch's service time and the
+signed remaining p95 budget.
+
+| Cap | Request | Earlier wait | Batch wait | Service | Margin | Batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 76 | 85.064 ms | 0.000 ms | 2.192 ms | +12.744 ms | 1 × 64 |
+| 8 | 77 | 139.712 ms | 0.000 ms | 3.152 ms | -42.864 ms | 4 × 96 |
+| 2 | 76 | 32.776 ms | 0.000 ms | 8.144 ms | +59.080 ms | 2 × 1024 |
+
+The cap 8 observation waits longer behind earlier batches, even though its
+own service is shorter than cap 2's. Cap 2's p95 request shares its batch
+with a 1024-token request. The example describes **one request per policy**,
+not independent p95s of queue and service time or a general diagnosis.
+
+With `--json`, each result and the winning result (if any) include a
+`p95_request` object. `position` is the 1-based data row, excluding the CSV
+header; tied latencies are ordered by that position. `arrival_ms` reflects
+the scenario's scaled arrival if applicable. `worker_wait_us` (the earlier
+wait column) measures
+time from arrival until preceding batches finish (zero if none are pending);
+this interval is not a measurement of hardware utilization. `batch_wait_us`
+measures any additional wait before this request's batch starts. Those two
+waits and `service_us` sum to the reported p95 in microseconds. The object
+also includes `batch_size`, `batch_max_tokens`, and `budget_margin_us`
+(negative means over budget; zero qualifies). Budget eligibility uses exact
+integer microseconds, even when displayed milliseconds round to the budget.
+Without the flag, the report format is unchanged.
+
 ## Bring a trace
 
 Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order. Malformed quoting, such as an unclosed quote or a space after a closing quote, is rejected.
