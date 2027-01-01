@@ -1,4 +1,5 @@
 import json
+from fractions import Fraction
 from pathlib import Path
 import random
 import subprocess
@@ -6,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from batch_window import Request, measure, read_trace, replay, sweep
+from batch_window import Request, measure, read_trace, replay, scale_trace, sweep
 
 HERE = Path(__file__).parent
 
@@ -163,6 +164,87 @@ class BatchingTests(unittest.TestCase):
         self.assertEqual(report["requests"], 80)
         self.assertEqual(report["best"]["wait_ms"], 0)
         self.assertEqual(report["best"]["p95_ms"], 5.112)
+
+    def test_spacing_scales_offsets_from_nonzero_origin(self):
+        jobs = [Request(11, 1), Request(12, 7), Request(13, 3), Request(13, 4), Request(17, 5)]
+        original = jobs[:]
+        self.assertEqual(scale_trace(jobs, Fraction(1)), original)
+        for factor, arrivals in ((Fraction(1, 2), [11, 11, 12, 12, 14]),
+                                 (Fraction(3, 2), [11, 12, 14, 14, 20]),
+                                 (Fraction(2), [11, 13, 15, 15, 23])):
+            with self.subTest(factor=factor):
+                scaled = scale_trace(jobs, factor)
+                self.assertEqual([r.at_ms for r in scaled], arrivals)
+                self.assertEqual([r.tokens for r in scaled], [1, 7, 3, 4, 5])
+        self.assertEqual(jobs, original)
+
+    def test_spacing_sweep_reproduces_readme(self):
+        cmd = [sys.executable, "batch_window.py", "examples/mixed.csv", "--size", "8,2",
+               "--wait", "0", "1", "3", "5", "--budget", "100", "--json"]
+        original = json.loads(subprocess.check_output(cmd, cwd=HERE))
+        self.assertEqual(set(original), {"requests", "budget_ms", "results", "best"})
+        report = json.loads(subprocess.check_output(
+            [*cmd, "--spacing-scale", "1/4,1/2,1,2,4"], cwd=HERE))
+        self.assertEqual(set(report), {"scenarios"})
+        scenarios = report["scenarios"]
+        self.assertEqual([s["spacing_scale"] for s in scenarios], ["1/4", "1/2", "1", "2", "4"])
+        self.assertEqual({k: v for k, v in scenarios[2].items() if k != "spacing_scale"}, original)
+        self.assertIsNone(scenarios[0]["best"])
+        self.assertEqual([(s["best"]["size"], s["best"]["wait_ms"], s["best"]["p95_ms"],
+                           round(s["best"]["requests_per_s"], 1)) for s in scenarios[1:]],
+                         [(2, 0, 95.920, 516.5), (2, 0, 40.920, 516.5),
+                          (8, 0, 9.680, 348.3), (1, 0, 7.648, 176.1)])
+        policies = [(r["size"], r["wait_ms"]) for r in original["results"]]
+        for scenario in scenarios:
+            self.assertEqual((scenario["requests"], scenario["budget_ms"]), (80, 100))
+            self.assertEqual([(r["size"], r["wait_ms"]) for r in scenario["results"]], policies)
+        self.assertEqual([next(r["p95_ms"] for r in s["results"]
+                               if (r["size"], r["wait_ms"]) == (2, 0)) for s in scenarios],
+                         [122.920, 95.920, 40.920, 9.488, 8.144])
+
+    def test_spacing_winners_can_depend_on_the_trace_ending(self):
+        jobs = read_trace(HERE / "examples/mixed.csv")
+        report = sweep(scale_trace(jobs, Fraction(2)), [8, 2], [0, 1, 3, 5], 100)
+        cap_two = next(row for row in report["results"]
+                       if (row["size"], row["wait_ms"]) == (2, 0))
+        self.assertEqual(round(cap_two["requests_per_s"], 1), 345.6)
+        sparse = sweep(scale_trace(jobs, Fraction(4)), [8, 2], [0, 1, 3, 5], 100)
+        throughputs = {row["requests_per_s"] for row in sparse["results"] if row["wait_ms"] == 0}
+        self.assertEqual(len(throughputs), 1)
+        for length, factor, winner in ((78, 2, 2), (79, 4, 8)):
+            with self.subTest(length=length, factor=factor):
+                result = sweep(scale_trace(jobs[:length], Fraction(factor)),
+                               [8, 2], [0, 1, 3, 5], 100)
+                self.assertEqual((result["best"]["size"], result["best"]["wait_ms"]), (winner, 0))
+
+    def test_spacing_scales_canonicalize_and_deduplicate_in_order(self):
+        cmd = [sys.executable, "batch_window.py", "examples/mixed.csv", "--size", "8,2",
+               "--wait", "0", "--budget", "100", "--spacing-scale", "2,1/2,0.5,2/4,2/1,1/4"]
+        report = json.loads(subprocess.check_output([*cmd, "--json"], cwd=HERE))
+        expected = ["2", "1/2", "1/4"]
+        self.assertEqual([s["spacing_scale"] for s in report["scenarios"]], expected)
+        output = subprocess.check_output(cmd, cwd=HERE, text=True)
+        sections = output.strip().split("\n\n")
+        self.assertEqual([s.splitlines()[0] for s in sections], [f"Spacing scale {f}" for f in expected])
+        self.assertEqual([s.count("80 requests | simulated | p95 budget 100 ms") for s in sections],
+                         [1, 1, 1])
+        self.assertIn("No configuration met this latency budget.", sections[-1])
+
+    def test_cli_rejects_bad_spacing_scales(self):
+        cmd = [sys.executable, "batch_window.py", "examples/mixed.csv"]
+        for factors in ("", "1,", "0", "-1/2", "1,0", "1/0", "nan", "inf", "two"):
+            with self.subTest(factors=factors):
+                result = subprocess.run([*cmd, f"--spacing-scale={factors}", "--json"],
+                                        cwd=HERE, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"spacing scales", result.stderr)
+        for args in (["--json"], []):
+            result = subprocess.run([*cmd, "--spacing-scale", "1/2,2", "--wait", "0", "-1", *args],
+                                    cwd=HERE, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"wait_ms nonnegative", result.stderr)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,32 @@ Now both caps meet the budget. Cap **8** has higher throughput and lower p95 lat
 
 These figures come from the simulator. They describe a deliberately simple cost model and say nothing about the speed of a particular GPU.
 
+## When arrival spacing changes the winner
+
+Keep the request lengths, their order, the worker, the tested policies and the budget fixed. Only compress or stretch the time between arrivals in the mixed trace.
+
+```sh
+python3 batch_window.py examples/mixed.csv --size 8,2 --wait 0 1 3 5 --budget 100 --spacing-scale 1/4,1/2,1,2,4
+```
+
+With a 100 ms p95 budget, the simulator selects these policies on the 80-request trace:
+
+| Arrival spacing | Cap 2, no wait p95 | Selected cap / wait | Selected p95 | Selected req/s |
+| --- | ---: | ---: | ---: | ---: |
+| 1/4 | 122.920 ms | None | — | — |
+| 1/2 | 95.920 ms | 2 / 0 ms | 95.920 ms | 516.5 |
+| 1 (original) | 40.920 ms | 2 / 0 ms | 40.920 ms | 516.5 |
+| 2 | 9.488 ms | 8 / 0 ms | 9.680 ms | 348.3 |
+| 4 | 8.144 ms | 1 / 0 ms | 7.648 ms | 176.1 |
+
+Compressed arrivals increase the offered load: at 1/4 spacing even the lowest tested p95 exceeds the budget. Stretching the arrivals reduces queueing. At twice the original spacing, cap 8 narrowly beats cap 2 on throughput (348.3 versus 345.6 requests/s), even though cap 2 has lower p95. At four times the spacing, the three zero-wait policies have equal throughput; the baseline wins on p95.
+
+Compare policies within each factor, not raw throughput across factors: slower arrivals can leave the same worker idle. These are results for this finite trace, not general rules for tuning batches. With compressed arrivals, a queue can grow over time, so p95 depends on trace length. The final requests matter too: replay just the first 78 requests and cap 2 wins at twice the spacing by the lower-p95 tie-break. Replay the first 79 and cap 8 wins at four times the spacing.
+
+The spacing factor is a positive number or fraction (e.g. `0.5` or `1/2`). The first arrival remains unchanged; each subsequent offset from that arrival is multiplied by the factor and rounded down to a whole millisecond. Smaller factors may create new arrival ties, which keep their original file order. The scaling is exact before rounding; it does not change token counts or service time. Each distinct factor is tested once, in the order given. Factor `1` reproduces the original trace.
+
+The text output shows one table per factor. Add `--json` to get a `scenarios` array with each canonical `spacing_scale` string and the same fields as the default report (`requests`, `budget_ms`, `results`, `best`). Omitting `--spacing-scale` retains the original output format.
+
 ## Bring a trace
 
 Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order. Malformed quoting, such as an unclosed quote or a space after a closing quote, is rejected.

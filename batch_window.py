@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 import json
 from pathlib import Path
 
@@ -103,6 +104,17 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
             "best": asdict(best) if best else None}
 
 
+def scale_trace(trace: list[Request], factor: Fraction) -> list[Request]:
+    """Scale offsets from the first arrival, rounding down to whole milliseconds."""
+    if factor <= 0:
+        raise ValueError("spacing scale must be positive")
+    if not trace:
+        return []
+    origin = trace[0].at_ms
+    return [Request(origin + (r.at_ms - origin) * factor.numerator // factor.denominator,
+                    r.tokens) for r in trace]
+
+
 def parse_sizes(value: str) -> list[int]:
     try:
         sizes = [int(part) for part in value.split(",")]
@@ -113,6 +125,27 @@ def parse_sizes(value: str) -> list[int]:
     return sizes
 
 
+def parse_spacing_scales(value: str) -> list[Fraction]:
+    try:
+        factors = [Fraction(part) for part in value.split(",")]
+    except (ValueError, ZeroDivisionError) as exc:
+        raise argparse.ArgumentTypeError("expected spacing scales such as 1/2,1,2") from exc
+    if any(factor <= 0 for factor in factors):
+        raise argparse.ArgumentTypeError("spacing scales must be positive")
+    return list(dict.fromkeys(factors))
+
+
+def print_report(report: dict) -> None:
+    print(f"{report['requests']} requests | simulated | p95 budget {report['budget_ms']} ms")
+    print("  cap   wait  batches   p95 ms    req/s   padding")
+    for r in report["results"]:
+        mark = "*" if r == report["best"] else " "
+        print(f"{mark}{r['size']:4} {r['wait_ms']:5}ms {r['batches']:6} "
+              f"{r['p95_ms']:9.3f} {r['requests_per_s']:8.1f} {r['padding_pct']:8.1f}%")
+    print("* highest throughput within budget" if report["best"]
+          else "No configuration met this latency budget.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
@@ -121,25 +154,35 @@ def main() -> None:
     parser.add_argument("--wait", type=int, nargs="+", default=[0, 1, 2, 4, 8],
                         help="wait times in ms (put the trace path before --wait)")
     parser.add_argument("--budget", type=int, default=20, help="p95 target in ms")
+    parser.add_argument("--spacing-scale", type=parse_spacing_scales, metavar="F[,F...]",
+                        help="arrival-spacing multipliers, e.g. 1/2,1,2 (>1 stretches arrivals)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.budget <= 0:
         parser.error("budget must be positive")
     try:
-        report = sweep(read_trace(args.trace), args.size, args.wait, args.budget)
+        trace = read_trace(args.trace)
+        if args.spacing_scale is None:
+            report = sweep(trace, args.size, args.wait, args.budget)
+        else:
+            report = {"scenarios": [
+                {"spacing_scale": str(factor),
+                 **sweep(scale_trace(trace, factor), args.size, args.wait, args.budget)}
+                for factor in args.spacing_scale
+            ]}
     except (OSError, ValueError, csv.Error) as exc:
         parser.error(str(exc))
     if args.json:
         print(json.dumps(report, indent=2))
         return
-    print(f"{report['requests']} requests | simulated | p95 budget {args.budget} ms")
-    print("  cap   wait  batches   p95 ms    req/s   padding")
-    for r in report["results"]:
-        mark = "*" if r == report["best"] else " "
-        print(f"{mark}{r['size']:4} {r['wait_ms']:5}ms {r['batches']:6} "
-              f"{r['p95_ms']:9.3f} {r['requests_per_s']:8.1f} {r['padding_pct']:8.1f}%")
-    print("* highest throughput within budget" if report["best"]
-          else "No configuration met this latency budget.")
+    if args.spacing_scale is None:
+        print_report(report)
+    else:
+        for i, scenario in enumerate(report["scenarios"]):
+            if i:
+                print()
+            print(f"Spacing scale {scenario['spacing_scale']}")
+            print_report(scenario)
 
 
 if __name__ == "__main__":
