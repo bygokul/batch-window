@@ -36,6 +36,35 @@ Now both caps meet the budget. Cap **8** has higher throughput and lower p95 lat
 
 These figures come from the simulator. They describe a deliberately simple cost model and say nothing about the speed of a particular GPU.
 
+## Does cap 2 hold up on a longer mixed trace?
+
+In the mixed trace, cap 2 meets the 100 ms p95 budget, but its queue grows at
+the original arrival rate. Replay three copies of the ten bursts, keeping
+the 12 ms spacing between burst starts across each join.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+from batch_window import Request, print_report, read_trace, sweep
+
+trace = read_trace(Path("examples/mixed.csv"))
+longer = [Request(r.at_ms + offset, r.tokens)
+          for offset in (0, 120, 240) for r in trace]
+for rows in (trace, longer):
+    print_report(sweep(rows, size=[8, 2], waits=[0], budget=100))
+PY
+```
+
+| Simulated requests | Cap 2 throughput | Cap 2 p95 | Tested caps within budget |
+| ---: | ---: | ---: | --- |
+| 80 | 516.5 req/s | 40.920 ms | 1, 2 |
+| 240 | 516.5 req/s | 106.664 ms | None |
+
+With zero wait and cap 2, each eight-request burst takes four batches and 15.488 ms of
+service. The worker falls another 3.488 ms behind every burst. Throughput
+stays flat while requests wait longer. Before relying on a short replay,
+check the same policy over a longer stretch of the same load.
+
 ## How much does the assumed cost matter?
 
 Repeat the quickstart with the same arrivals, token counts, policies and budget.
@@ -85,7 +114,7 @@ With a 100 ms p95 budget, the simulator selects these policies on the 80-request
 
 Compressed arrivals increase the offered load: at 1/4 spacing even the lowest tested p95 exceeds the budget. Stretching the arrivals reduces queueing. At twice the original spacing, cap 8 narrowly beats cap 2 on throughput (348.3 versus 345.6 requests/s), even though cap 2 has lower p95. At four times the spacing, the three zero-wait policies have equal throughput; the baseline wins on p95.
 
-Compare policies within each factor, not raw throughput across factors: slower arrivals can leave the same worker idle. These are results for this finite trace, not general rules for tuning batches. With compressed arrivals, a queue can grow over time, so p95 depends on trace length. The final requests matter too: replay just the first 78 requests and cap 2 wins at twice the spacing by the lower-p95 tie-break. Replay the first 79 and cap 8 wins at four times the spacing.
+Compare policies within each factor, not raw throughput across factors: slower arrivals can leave the same worker idle. These are results for this finite trace, not general rules for tuning batches. The final requests matter too: replay just the first 78 requests and cap 2 wins at twice the spacing by the lower-p95 tie-break. Replay the first 79 and cap 8 wins at four times the spacing.
 
 The spacing factor is a positive number or fraction (e.g. `0.5` or `1/2`). The first arrival remains unchanged; each subsequent offset from that arrival is multiplied by the factor and rounded down to a whole millisecond. Smaller factors may create new arrival ties, which keep their original file order. The scaling is exact before rounding; it does not change token counts or service time. Each distinct factor is tested once, in the order given. Factor `1` reproduces the original trace.
 
