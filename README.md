@@ -211,6 +211,40 @@ The spacing factor is a positive number or fraction (e.g. `0.5` or `1/2`). The f
 
 The text output shows one table per factor. Add `--json` to get a `scenarios` array with each canonical `spacing_scale` string and the same fields as the default report (`requests`, `budget_ms`, `results`, `best`). Omitting `--spacing-scale` retains the original output format.
 
+### One setting for several loads
+
+Suppose the worker has to keep the same batch cap and wait as traffic changes.
+Which settings meet a 7 ms p95 budget at **both** spacings? Check every row.
+A star marks the highest throughput within budget at one spacing.
+
+```sh
+python3 batch_window.py examples/bursts.csv --size 2,8 --wait 1 4 --budget 7 \
+  --spacing-scale 1/2,2 --explain-p95 --json | python3 -c '
+import json, sys
+scenarios = json.load(sys.stdin)["scenarios"]
+passing = [
+    {(r["size"], r["wait_ms"]) for r in s["results"]
+     if r["p95_request"]["budget_margin_us"] >= 0}
+    for s in scenarios
+]
+print(sorted(set.intersection(*passing)))
+'
+```
+
+The result is `[(8, 1)]`. Only cap 8 with a 1 ms wait meets both targets.
+Its simulated p95 is 6.040 ms at half spacing and 4.728 ms at double spacing.
+It wins neither sweep. The half-spacing winner (8, 4) takes 7.440 ms at
+double spacing. The double-spacing winner (2, 4) takes 40.280 ms at half spacing.
+
+Change `--wait 1 4` to `--wait 4` and the same two stars remain, but the
+result is `[]`. This check includes the one-at-a-time baseline and uses
+full-trace latency. It covers only the spacings tested.
+
+Try an intermediate load. Keep `--wait 4` and raise `--budget` to 8.
+The result is now `[(8, 4)]`. Change `--spacing-scale 1/2,2` to
+`--spacing-scale 1/2,1,2` and it becomes `[]`. At the original spacing,
+cap 8 with a 4 ms wait takes 8.016 ms at p95.
+
 ## Inspect the request at p95
 
 The table says which policies qualify, but not how an individual request reached
