@@ -45,13 +45,23 @@ the 12 ms spacing between burst starts across each join.
 ```sh
 python3 - <<'PY'
 from pathlib import Path
-from batch_window import Request, print_report, read_trace, sweep
+from batch_window import Request, print_report, read_trace, replay, sweep
 
 trace = read_trace(Path("examples/mixed.csv"))
 longer = [Request(r.at_ms + offset, r.tokens)
           for offset in (0, 120, 240) for r in trace]
-for rows in (trace, longer):
+# First ten bursts unchanged; later bursts start every 24 ms.
+relieved = [Request(r.at_ms + 12 * max(0, i // 8 - 9), r.tokens)
+            for i, r in enumerate(longer)]
+for label, rows in (("short", trace), ("sustained", longer), ("relieved", relieved)):
+    print(label)
     print_report(sweep(rows, size=[8, 2], waits=[0], budget=100))
+    if label != "short":
+        for cap in (2, 8):
+            waits = [b.start_us - 1000 * r.at_ms
+                     for b in replay(rows, cap, 0) for r in b.requests]
+            print(f"Cap {cap} first-request waits (ms), bursts 10/14/30:",
+                  [waits[8 * (n - 1)] / 1000 for n in (10, 14, 30)])
 PY
 ```
 
@@ -64,6 +74,23 @@ With zero wait and cap 2, each eight-request burst takes four batches and 15.488
 service. The worker falls another 3.488 ms behind every burst. Throughput
 stays flat while requests wait longer. Before relying on a short replay,
 check the same policy over a longer stretch of the same load.
+
+Now keep the 240 requests, lengths, their order, caps, wait and cost the same,
+but slow the arrivals after burst 10. With cap 2 and zero configured wait,
+the first request of each burst waits this long for earlier work:
+
+| Spacing after burst 10 | Burst 10 | Burst 14 | Burst 30 | Cap 2 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 12 ms (sustained) | 31.392 ms | 45.344 ms | 101.152 ms | 106.664 ms |
+| 24 ms (relieved) | 31.392 ms | 0 ms | 0 ms | 36.904 ms |
+
+With cap 2, the first request of burst 14 finds no earlier work waiting,
+and another 16 bursts follow. Cap 8 instead falls further behind even at
+24 ms spacing: its first-request wait grows from 115.136 ms at burst 10 to
+166.656 ms at burst 30. Recovery and meeting p95 are different questions:
+if more than 5% of all requests exceed the budget during overload, full-trace
+p95 stays over budget even after the queue clears. Compare policies within
+the same arrival schedule, not throughput across these two schedules.
 
 ## How much does the assumed cost matter?
 
