@@ -70,6 +70,21 @@ class BatchingTests(unittest.TestCase):
             path.write_bytes(b"\xef\xbb\xbfat_ms,tokens\r\n0,64\r\n")
             self.assertEqual(read_trace(path), [Request(0, 64)])
 
+    def test_tied_arrival_order_can_change_the_winner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "ties.csv")
+            for lengths, p95, winner in [
+                ([64, 512, 64, 512], 10.144, 4),
+                ([64, 64, 512, 512], 7.456, 2),
+            ]:
+                with self.subTest(lengths=lengths):
+                    path.write_text("at_ms,tokens\n" + "".join(f"0,{n}\n" for n in lengths))
+                    trace = read_trace(path)
+                    self.assertEqual([r.tokens for r in trace], lengths)
+                    report = sweep(trace, [2, 4], [0], 10)
+                    self.assertEqual(report["best"]["size"], winner)
+                    self.assertEqual([r["p95_ms"] for r in report["results"]], [11.456, p95, 8.144])
+
     def test_bad_traces(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "bad.csv")

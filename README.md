@@ -294,7 +294,29 @@ Without the flag, the report format is unchanged.
 
 ## Bring a trace
 
-Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Rows must be ordered by arrival. Ties keep file order. Malformed quoting, such as an unclosed quote or a space after a closing quote, is rejected.
+Use a UTF-8 CSV with integer arrival times in milliseconds and positive token counts. Order rows by arrival and preserve queue order within each millisecond. The simulator serves ties in file order. It rejects malformed quoting, such as an unclosed quote or a space after a closing quote.
+
+### Keep the original order for tied arrivals
+
+Suppose four requests entered the queue in this order. Save them as `ties.csv`.
+
+```csv
+at_ms,tokens
+0,64
+0,512
+0,64
+0,512
+```
+
+```sh
+python3 batch_window.py ties.csv --size 2,4 --wait 0 --budget 10
+```
+
+Cap 4 wins at 8.144 ms p95. Both caps pad the short requests to 512 tokens. Cap 2 pays the 2 ms batch cost twice and misses the budget at 10.144 ms.
+
+Swap the middle two rows, as a secondary sort by token count would, and rerun. Cap 2 now pairs equal lengths and wins at 7.456 ms. Cap 4 still takes 8.144 ms. The simulator replayed a different queue.
+
+If the original order is unknown, try another plausible order for tied rows. A change in winner means this trace alone can't settle the choice.
 
 ### How the last request can change the winner
 
