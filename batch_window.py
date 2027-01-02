@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import csv
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -108,23 +109,27 @@ def _p95_request(batches: list[Batch], latency_us: int, tie_offset: int) -> dict
 
 
 def _measure(trace: list[Request], size: int, wait_ms: int,
-             *, explain_p95: bool = False,
-             cost_us: tuple[int, int] | None = None) -> tuple[Result, int, int, dict | None]:
+             *, explain_budget_us: int | None = None,
+             cost_us: tuple[int, int] | None = None) -> tuple[Result, int, int, dict]:
     if not trace:
         raise ValueError("a measurement needs at least one request")
     batches = replay(trace, size, wait_ms, cost_us=cost_us)
     latency = sorted(b.end_us - r.at_ms * 1000 for b in batches for r in b.requests)
     rank = (95 * len(latency) - 1) // 100
     p95 = latency[rank]
-    example = _p95_request(batches, p95, rank - latency.index(p95)) if explain_p95 else None
-    if example is not None:
+    details = {}
+    if explain_budget_us is not None:
+        example = _p95_request(batches, p95, rank - latency.index(p95))
         example["same_latency_count"] = latency.count(p95)
+        example["budget_margin_us"] = explain_budget_us - p95
+        details["p95_request"] = example
+        details["requests_over_budget"] = len(latency) - bisect_right(latency, explain_budget_us)
     elapsed = batches[-1].end_us - 1000 * trace[0].at_ms
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
     return (Result(size, wait_ms, len(batches), p95 / 1000,
                    1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded),
-            elapsed, p95, example)
+            elapsed, p95, details)
 
 
 def measure(trace: list[Request], size: int, wait_ms: int,
@@ -138,15 +143,13 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
     policies = [(1, 0)] + [(n, w) for n in sizes for w in waits]
     rows = []
     eligible = []
+    budget_us = 1000 * budget
     for n, w in dict.fromkeys(policies):
-        result, elapsed_us, p95_us, example = _measure(
-            trace, n, w, explain_p95=explain_p95, cost_us=cost_us)
-        row = asdict(result)
-        margin_us = 1000 * budget - p95_us
-        if example is not None:
-            row["p95_request"] = {**example, "budget_margin_us": margin_us}
+        result, elapsed_us, p95_us, details = _measure(
+            trace, n, w, explain_budget_us=budget_us if explain_p95 else None, cost_us=cost_us)
+        row = {**asdict(result), **details}
         rows.append(row)
-        if margin_us >= 0:
+        if p95_us <= budget_us:
             eligible.append(((elapsed_us, p95_us, w, n), row))
     # Every policy completes the same requests. Least elapsed is highest throughput.
     best = min(eligible, key=lambda item: item[0])[1] if eligible else None
@@ -210,12 +213,12 @@ def print_report(report: dict) -> None:
           else "No configuration met this latency budget.")
     if "p95_request" in report["results"][0]:
         print("\np95 request per policy (times in ms; same p95 counts exact latency "
-              "matches, including shown request)")
-        print("  cap   wait  request  same p95  earlier wait  batch wait   service    margin  batch")
+              "matches, including shown request. Over budget counts late requests.)")
+        print("  cap   wait  request  same p95  over budget  earlier wait  batch wait   service    margin  batch")
         for r in report["results"]:
             p = r["p95_request"]
             print(f"{r['size']:5} {r['wait_ms']:5}ms {p['position']:7} {p['same_latency_count']:9} "
-                  f"{p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
+                  f"{r['requests_over_budget']:12} {p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
                   f"{p['service_us']/1000:9.3f} {p['budget_margin_us']/1000:+9.3f}  "
                   f"{p['batch_size']} x {p['batch_max_tokens']} tokens")
 
@@ -233,7 +236,7 @@ def main() -> None:
     parser.add_argument("--cost-us", type=parse_cost_us, metavar="BASE,PER_TOKEN",
                         help="assumed positive integer microseconds per batch and per padded token")
     parser.add_argument("--explain-p95", action="store_true",
-                        help="show the actual nearest-rank p95 request for each policy")
+                        help="show the nearest-rank p95 request and count over budget for each policy")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.budget <= 0:

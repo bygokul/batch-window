@@ -297,6 +297,34 @@ class BatchingTests(unittest.TestCase):
             if explain:
                 self.assertEqual(report["results"][0]["p95_request"]["budget_margin_us"], -1)
 
+    def test_over_budget_counts_strict_misses_even_when_p95_qualifies(self):
+        for misses in (0, 1, 2, 20):
+            with self.subTest(misses=misses):
+                jobs = [Request(10 * i, 4001 if i < misses else 4000) for i in range(20)]
+                report = sweep(jobs, 1, [0], 5, cost_us=(1000, 1), explain_p95=True)
+                row = report["results"][0]
+                self.assertEqual(row["requests_over_budget"], misses)
+                self.assertEqual(row["p95_request"]["budget_margin_us"], 0 if misses <= 1 else -1)
+                self.assertEqual(report["best"], row if misses <= 1 else None)
+
+    def test_faster_qualifying_policy_can_have_more_misses(self):
+        jobs = [Request(0, 1)] + [Request(10 * i, 1) for i in range(19)]
+        report = sweep(jobs, 2, [1], 3, cost_us=(1599, 1), explain_p95=True)
+        baseline, paired = report["results"]
+        self.assertEqual((baseline["requests_over_budget"], paired["requests_over_budget"]), (1, 0))
+        self.assertEqual(report["best"], baseline)
+
+    def test_same_p95_can_hide_different_miss_counts(self):
+        command = [sys.executable, "batch_window.py", "examples/bursts.csv",
+                   "--size", "9", "--wait", "12", "14", "--budget", "17", "--explain-p95"]
+        report = json.loads(subprocess.check_output([*command, "--json"], cwd=HERE))
+        self.assertEqual([(r["p95_ms"], r["requests_over_budget"])
+                          for r in report["results"][1:]], [(16.592, 0), (16.592, 4)])
+        output = subprocess.check_output(command, cwd=HERE, text=True)
+        self.assertIn("over budget", output)
+        self.assertIn("9 12ms 37 11 0 3.592", " ".join(output.split()))
+        self.assertIn("9 14ms 64 11 4 2.592", " ".join(output.split()))
+
     def test_p95_request_idle_worker_waits_to_form_a_batch(self):
         # Both arrivals see an idle worker; the partial batch waits 5ms.
         jobs = [Request(0, 100), Request(9, 100)]
@@ -313,11 +341,12 @@ class BatchingTests(unittest.TestCase):
                        "--wait", "8", "--budget", "10", "--json"]
 
             def without_details(report):
-                return {**report, "results": [
-                    {k: v for k, v in row.items() if k != "p95_request"}
-                    for row in report["results"]
-                ], "best": ({k: v for k, v in report["best"].items() if k != "p95_request"}
-                            if report["best"] else None)}
+                def plain(row):
+                    return {k: v for k, v in row.items()
+                            if k not in ("p95_request", "requests_over_budget")}
+
+                return {**report, "results": [plain(row) for row in report["results"]],
+                        "best": plain(report["best"]) if report["best"] else None}
 
             for spacing in ([], ["--spacing-scale", "1/2,1,2"]):
                 with self.subTest(spacing=spacing):
@@ -326,6 +355,8 @@ class BatchingTests(unittest.TestCase):
                         [*command, *spacing, "--explain-p95"], cwd=HERE))
                     if spacing:
                         scenarios = explained["scenarios"]
+                        self.assertEqual([s["results"][1]["requests_over_budget"]
+                                          for s in scenarios], [1, 1, 1])
                         self.assertEqual([without_details(s) for s in scenarios],
                                          original["scenarios"])
                         self.assertEqual([s["results"][1]["p95_request"] for s in scenarios], [
@@ -356,9 +387,11 @@ class BatchingTests(unittest.TestCase):
                 self.assertIn("p95 request", output.lower())
                 self.assertIn("same p95 counts exact latency matches, including shown request",
                               output)
-                self.assertIn(f"2 0ms 76 2 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
+                misses, large_misses = (0, 32) if budget == "100" else (7, 64)
+                self.assertIn(f"2 0ms 76 2 {misses} 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
                               " ".join(output.split()))
-                self.assertIn("8 0ms 77 1 139.712 0.000 3.152", " ".join(output.split()))
+                self.assertIn(f"8 0ms 77 1 {large_misses} 139.712 0.000 3.152",
+                              " ".join(output.split()))
         for options in (["--size", "0"], ["--wait", "-1"], ["--spacing-scale", "0"]):
             original = subprocess.run(
                 [*command, "100", *options, "--json"], cwd=HERE, capture_output=True)

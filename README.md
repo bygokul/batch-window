@@ -162,16 +162,34 @@ additional wait before its own batch starts, the batch's service time and the
 signed remaining p95 budget. Same p95 counts the requests in that policy's
 replay whose total latency exactly equals its p95, including the request shown.
 
-| Cap | Request | Same p95 | Earlier wait | Batch wait | Service | Margin | Batch |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 76 | 1 | 85.064 ms | 0.000 ms | 2.192 ms | +12.744 ms | 1 × 64 |
-| 8 | 77 | 1 | 139.712 ms | 0.000 ms | 3.152 ms | -42.864 ms | 4 × 96 |
-| 2 | 76 | 2 | 32.776 ms | 0.000 ms | 8.144 ms | +59.080 ms | 2 × 1024 |
+| Cap | Request | Same p95 | Over budget | Earlier wait | Batch wait | Service | Margin | Batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 76 | 1 | 0 | 85.064 ms | 0.000 ms | 2.192 ms | +12.744 ms | 1 × 64 |
+| 8 | 77 | 1 | 32 | 139.712 ms | 0.000 ms | 3.152 ms | -42.864 ms | 4 × 96 |
+| 2 | 76 | 2 | 0 | 32.776 ms | 0.000 ms | 8.144 ms | +59.080 ms | 2 × 1024 |
 
 The cap 8 observation waits longer behind earlier batches, even though its
 own service is shorter than cap 2's. Cap 2's p95 request shares its batch
 with a 1024-token request. The example describes **one request per policy**,
 not independent p95s of queue and service time or a general diagnosis.
+
+**Over budget** (`requests_over_budget` on each explained JSON result and
+winner) counts requests whose latency strictly exceeds the budget. A miss
+by one microsecond counts as much as a miss by a second. To meet a nearest-rank
+p95 target, the number of misses must be at most the request count divided
+by 20, rounded down.
+Among qualifying policies, the simulator still ranks by throughput.
+
+Try two waits that meet the same p95 target.
+
+```sh
+python3 batch_window.py examples/bursts.csv --size 9 --wait 12 14 --budget 17 --explain-p95
+```
+
+Both waits give a simulated p95 of 16.592 ms. With a 12 ms wait, all 80
+requests finish within 17 ms of arrival. With a 14 ms wait, the last
+partial batch starts 2 ms later and four requests exceed 17 ms. The
+nearest-rank p95 is the 76th latency out of 80, so it misses those four.
 
 Equal total latencies can have different breakdowns. For example, replay
 `0,1200` and `5,1000` under the one-at-a-time baseline: both requests take
