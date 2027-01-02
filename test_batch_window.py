@@ -304,6 +304,7 @@ class BatchingTests(unittest.TestCase):
                 report = sweep(jobs, 1, [0], 5, cost_us=(1000, 1), explain_p95=True)
                 row = report["results"][0]
                 self.assertEqual(row["requests_over_budget"], misses)
+                self.assertEqual(row["max_overrun_us"], 1 if misses else 0)
                 self.assertEqual(row["p95_request"]["budget_margin_us"], 0 if misses <= 1 else -1)
                 self.assertEqual(report["best"], row if misses <= 1 else None)
 
@@ -322,8 +323,43 @@ class BatchingTests(unittest.TestCase):
                           for r in report["results"][1:]], [(16.592, 0), (16.592, 4)])
         output = subprocess.check_output(command, cwd=HERE, text=True)
         self.assertIn("over budget", output)
-        self.assertIn("9 12ms 37 11 0 3.592", " ".join(output.split()))
-        self.assertIn("9 14ms 64 11 4 2.592", " ".join(output.split()))
+        self.assertIn("9 12ms 37 11 0 0.000 3.592", " ".join(output.split()))
+        self.assertIn("9 14ms 64 11 4 1.304 2.592", " ".join(output.split()))
+
+    def test_worst_miss_can_be_in_the_middle_of_a_qualifying_trace(self):
+        tokens = [4000] * 60
+        tokens[9], tokens[29], tokens[49] = 4001, 4750, 4001
+        jobs = [Request(i * 10, n) for i, n in enumerate(tokens)]
+        best = sweep(jobs, 1, [0], 5, cost_us=(1000, 1), explain_p95=True)["best"]
+        self.assertEqual(best["p95_request"]["budget_margin_us"], 0)
+        self.assertEqual(best["requests_over_budget"], 3)
+        self.assertIs(type(best["max_overrun_us"]), int)
+        self.assertEqual(best["max_overrun_us"], 750)
+
+    def test_same_p95_and_miss_count_can_hide_a_larger_overrun(self):
+        command = [sys.executable, "batch_window.py", "examples/bursts.csv",
+                   "--size", "10", "--wait", "13", "14", "--explain-p95", "--budget"]
+        for budget, expected in [("17", [(4, 880), (4, 1880)]), ("18", [(0, 0), (2, 880)])]:
+            report = json.loads(subprocess.check_output([*command, budget, "--json"], cwd=HERE))
+            rows = report["results"][1:]
+            self.assertEqual([r["p95_ms"] for r in rows], [16.88, 16.88])
+            self.assertEqual([(r["requests_over_budget"], r["max_overrun_us"]) for r in rows],
+                             expected)
+            self.assertEqual(report["best"], rows[1])
+        output = subprocess.check_output([*command, "17"], cwd=HERE, text=True)
+        self.assertIn("max late", output)
+        self.assertIn("10 13ms 71 12 4 0.880", " ".join(output.split()))
+        self.assertIn("10 14ms 72 14 4 1.880", " ".join(output.split()))
+
+    def test_explained_maximum_can_exceed_float_range_even_when_p95_fits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "trace.csv")
+            path.write_text("at_ms,tokens\n" + "".join(f"{i * 10},1\n" for i in range(19))
+                            + f"190,{10**312}\n")
+            output = subprocess.check_output(
+                [sys.executable, "batch_window.py", str(path), "--size", "1", "--wait", "0",
+                 "--budget", "5", "--explain-p95"], cwd=HERE, text=True)
+            self.assertIn(f"{3 * 10**309 - 3}.000", output)
 
     def test_p95_request_idle_worker_waits_to_form_a_batch(self):
         # Both arrivals see an idle worker; the partial batch waits 5ms.
@@ -343,7 +379,7 @@ class BatchingTests(unittest.TestCase):
             def without_details(report):
                 def plain(row):
                     return {k: v for k, v in row.items()
-                            if k not in ("p95_request", "requests_over_budget")}
+                            if k not in ("p95_request", "requests_over_budget", "max_overrun_us")}
 
                 return {**report, "results": [plain(row) for row in report["results"]],
                         "best": plain(report["best"]) if report["best"] else None}
@@ -357,6 +393,8 @@ class BatchingTests(unittest.TestCase):
                         scenarios = explained["scenarios"]
                         self.assertEqual([s["results"][1]["requests_over_budget"]
                                           for s in scenarios], [1, 1, 1])
+                        self.assertEqual([s["results"][1]["max_overrun_us"]
+                                          for s in scenarios], [60, 2000, 6000])
                         self.assertEqual([without_details(s) for s in scenarios],
                                          original["scenarios"])
                         self.assertEqual([s["results"][1]["p95_request"] for s in scenarios], [
@@ -388,9 +426,10 @@ class BatchingTests(unittest.TestCase):
                 self.assertIn("same p95 counts exact latency matches, including shown request",
                               output)
                 misses, large_misses = (0, 32) if budget == "100" else (7, 64)
-                self.assertIn(f"2 0ms 76 2 {misses} 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
+                late, large_late = ("0.000", "51.712") if budget == "100" else ("3.880", "111.712")
+                self.assertIn(f"2 0ms 76 2 {misses} {late} 32.776 0.000 8.144 {margin} 2 x 1024 tokens",
                               " ".join(output.split()))
-                self.assertIn(f"8 0ms 77 1 {large_misses} 139.712 0.000 3.152",
+                self.assertIn(f"8 0ms 77 1 {large_misses} {large_late} 139.712 0.000 3.152",
                               " ".join(output.split()))
         for options in (["--size", "0"], ["--wait", "-1"], ["--spacing-scale", "0"]):
             original = subprocess.run(

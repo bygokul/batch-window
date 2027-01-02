@@ -124,6 +124,7 @@ def _measure(trace: list[Request], size: int, wait_ms: int,
         example["budget_margin_us"] = explain_budget_us - p95
         details["p95_request"] = example
         details["requests_over_budget"] = len(latency) - bisect_right(latency, explain_budget_us)
+        details["max_overrun_us"] = max(0, latency[-1] - explain_budget_us)
     elapsed = batches[-1].end_us - 1000 * trace[0].at_ms
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
@@ -213,12 +214,15 @@ def print_report(report: dict) -> None:
           else "No configuration met this latency budget.")
     if "p95_request" in report["results"][0]:
         print("\np95 request per policy (times in ms; same p95 counts exact latency "
-              "matches, including shown request. Over budget counts late requests.)")
-        print("  cap   wait  request  same p95  over budget  earlier wait  batch wait   service    margin  batch")
+              "matches, including shown request.)")
+        print("Over budget counts late requests. Max late is the largest overrun across all requests (ms).")
+        print("  cap   wait  request  same p95  over budget  max late  earlier wait  batch wait   service    margin  batch")
         for r in report["results"]:
             p = r["p95_request"]
+            ms, us = divmod(r["max_overrun_us"], 1000)
             print(f"{r['size']:5} {r['wait_ms']:5}ms {p['position']:7} {p['same_latency_count']:9} "
-                  f"{r['requests_over_budget']:12} {p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
+                  f"{r['requests_over_budget']:12} {ms:5}.{us:03} "
+                  f"{p['worker_wait_us']/1000:13.3f} {p['batch_wait_us']/1000:11.3f} "
                   f"{p['service_us']/1000:9.3f} {p['budget_margin_us']/1000:+9.3f}  "
                   f"{p['batch_size']} x {p['batch_max_tokens']} tokens")
 
@@ -236,7 +240,7 @@ def main() -> None:
     parser.add_argument("--cost-us", type=parse_cost_us, metavar="BASE,PER_TOKEN",
                         help="assumed positive integer microseconds per batch and per padded token")
     parser.add_argument("--explain-p95", action="store_true",
-                        help="show the nearest-rank p95 request and count over budget for each policy")
+                        help="show the p95 request, count over budget and maximum overrun per policy")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.budget <= 0:
