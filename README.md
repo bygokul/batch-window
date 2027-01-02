@@ -200,7 +200,7 @@ python3 -m unittest -v
 
 Use commas between batch caps and spaces between wait times. Each cap runs with each wait time. The table includes the one-at-a-time baseline and shows each distinct pair once, even when it misses the budget.
 
-The star marks the highest throughput among the tested settings that meet your p95 budget. Ties favor lower p95, then a shorter wait, then a smaller cap. When nothing qualifies, the JSON field `best` is null.
+The star marks the highest throughput among the tested settings that meet your p95 budget. Ties favor lower p95, then a shorter wait, then a smaller cap. Selection uses exact integer microseconds, so rows that look tied after rounding may not be. When nothing qualifies, the JSON field `best` is null.
 
 ## What the clock measures
 

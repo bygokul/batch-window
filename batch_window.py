@@ -109,7 +109,7 @@ def _p95_request(batches: list[Batch], latency_us: int, tie_offset: int) -> dict
 
 def _measure(trace: list[Request], size: int, wait_ms: int,
              *, explain_p95: bool = False,
-             cost_us: tuple[int, int] | None = None) -> tuple[Result, int, dict | None]:
+             cost_us: tuple[int, int] | None = None) -> tuple[Result, int, int, dict | None]:
     if not trace:
         raise ValueError("a measurement needs at least one request")
     batches = replay(trace, size, wait_ms, cost_us=cost_us)
@@ -123,7 +123,8 @@ def _measure(trace: list[Request], size: int, wait_ms: int,
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
     return (Result(size, wait_ms, len(batches), p95 / 1000,
-                   1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded), p95, example)
+                   1_000_000 * len(trace) / elapsed, 100 * (padded - used) / padded),
+            elapsed, p95, example)
 
 
 def measure(trace: list[Request], size: int, wait_ms: int,
@@ -138,16 +139,17 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
     rows = []
     eligible = []
     for n, w in dict.fromkeys(policies):
-        result, p95_us, example = _measure(trace, n, w, explain_p95=explain_p95, cost_us=cost_us)
+        result, elapsed_us, p95_us, example = _measure(
+            trace, n, w, explain_p95=explain_p95, cost_us=cost_us)
         row = asdict(result)
         margin_us = 1000 * budget - p95_us
         if example is not None:
             row["p95_request"] = {**example, "budget_margin_us": margin_us}
         rows.append(row)
         if margin_us >= 0:
-            eligible.append(row)
-    best = max(eligible, key=lambda r: (r["requests_per_s"], -r["p95_ms"], -r["wait_ms"],
-                                       -r["size"]), default=None)
+            eligible.append(((elapsed_us, p95_us, w, n), row))
+    # Every policy completes the same requests. Least elapsed is highest throughput.
+    best = min(eligible, key=lambda item: item[0])[1] if eligible else None
     report = {"requests": len(trace), "budget_ms": budget, "results": rows,
               "best": dict(best) if best else None}
     if cost_us is not None:

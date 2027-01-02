@@ -127,7 +127,34 @@ class BatchingTests(unittest.TestCase):
     def test_tie_favors_smaller_cap_regardless_of_order(self):
         jobs = [Request(0, 1), Request(0, 1)]
         for caps in ([2, 4], [4, 2, 4]):
-            self.assertEqual(sweep(jobs, caps, [0], 10)["best"]["size"], 2)
+            best = sweep(jobs, caps, [5, 0], 10)["best"]
+            self.assertEqual((best["size"], best["wait_ms"]), (2, 0))
+
+    def test_rank_uses_exact_elapsed_when_float_throughput_ties(self):
+        jobs = [Request(*row) for row in [(0, 1), (0, 2000), (10**17, 1), (10**17, 1)]]
+        report = sweep(jobs, 2, [0], 20)
+        one, two = report["results"]
+        self.assertEqual(one["requests_per_s"], two["requests_per_s"])
+        self.assertEqual(replay(jobs, 1, 0)[-1].end_us - replay(jobs, 2, 0)[-1].end_us, 2000)
+        self.assertEqual(report["best"]["size"], 2)
+        # The faster policy misses a tighter budget.
+        self.assertEqual(sweep(jobs, 2, [0], 12)["best"]["size"], 1)
+
+    def test_rank_uses_exact_p95_when_float_p95_ties(self):
+        jobs = [Request(*row) for row in [(0, 10**20), (0, 10**20), (10**18, 1)]]
+        report = sweep(jobs, 2, [0], 10**18, explain_p95=True)
+        one, two = report["results"]
+        self.assertEqual(one["p95_ms"], two["p95_ms"])
+        self.assertEqual(replay(jobs, 1, 0)[-1].end_us, replay(jobs, 2, 0)[-1].end_us)
+        self.assertEqual(two["p95_request"]["budget_margin_us"]
+                         - one["p95_request"]["budget_margin_us"], 2000)
+        self.assertEqual(report["best"]["size"], 2)
+
+    def test_tie_prefers_shorter_wait_over_smaller_cap(self):
+        jobs = [Request(*row) for row in
+                [(0, 1), (1, 1), (1, 1), (1, 1), (100, 400), (100, 400)]]
+        best = sweep(jobs, [2, 4], [0, 5], 10)["best"]
+        self.assertEqual((best["size"], best["wait_ms"]), (4, 0))
 
     def test_cli_multiple_caps_before_path(self):
         cmd = [sys.executable, "batch_window.py", "--size", "8,2", "examples/mixed.csv",
