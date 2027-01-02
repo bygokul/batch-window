@@ -109,22 +109,34 @@ def _p95_request(batches: list[Batch], latency_us: int, tie_offset: int) -> dict
 
 
 def _measure(trace: list[Request], size: int, wait_ms: int,
-             *, explain_budget_us: int | None = None,
+             *, budget_us: int | None = None, explain_p95: bool = False,
+             warmup_requests: int | None = None,
              cost_us: tuple[int, int] | None = None) -> tuple[Result, int, int, dict]:
     if not trace:
         raise ValueError("a measurement needs at least one request")
     batches = replay(trace, size, wait_ms, cost_us=cost_us)
-    latency = sorted(b.end_us - r.at_ms * 1000 for b in batches for r in b.requests)
+    latency = [b.end_us - r.at_ms * 1000 for b in batches for r in b.requests]
+    details = {}
+    if warmup_requests is not None:
+        assert budget_us is not None
+        # Slice in FIFO row order, even if the split falls inside a batch.
+        window = sorted(latency[warmup_requests:])
+        window_rank = (95 * len(window) - 1) // 100
+        details["window"] = {
+            "p95_us": window[window_rank],
+            "requests_over_budget": len(window) - bisect_right(window, budget_us),
+        }
+    latency.sort()
     rank = (95 * len(latency) - 1) // 100
     p95 = latency[rank]
-    details = {}
-    if explain_budget_us is not None:
+    if explain_p95:
+        assert budget_us is not None
         example = _p95_request(batches, p95, rank - latency.index(p95))
         example["same_latency_count"] = latency.count(p95)
-        example["budget_margin_us"] = explain_budget_us - p95
+        example["budget_margin_us"] = budget_us - p95
         details["p95_request"] = example
-        details["requests_over_budget"] = len(latency) - bisect_right(latency, explain_budget_us)
-        details["max_overrun_us"] = max(0, latency[-1] - explain_budget_us)
+        details["requests_over_budget"] = len(latency) - bisect_right(latency, budget_us)
+        details["max_overrun_us"] = max(0, latency[-1] - budget_us)
     elapsed = batches[-1].end_us - 1000 * trace[0].at_ms
     used = sum(r.tokens for r in trace)
     padded = sum(len(b.requests) * max(r.tokens for r in b.requests) for b in batches)
@@ -139,7 +151,11 @@ def measure(trace: list[Request], size: int, wait_ms: int,
 
 
 def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget: int,
-          *, explain_p95: bool = False, cost_us: tuple[int, int] | None = None) -> dict:
+          *, explain_p95: bool = False, cost_us: tuple[int, int] | None = None,
+          warmup_requests: int | None = None) -> dict:
+    if warmup_requests is not None and (
+            type(warmup_requests) is not int or not 0 <= warmup_requests < len(trace)):
+        raise ValueError("warmup requests must be a nonnegative integer less than trace length")
     sizes = [size] if isinstance(size, int) else size
     policies = [(1, 0)] + [(n, w) for n in sizes for w in waits]
     rows = []
@@ -147,7 +163,8 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
     budget_us = 1000 * budget
     for n, w in dict.fromkeys(policies):
         result, elapsed_us, p95_us, details = _measure(
-            trace, n, w, explain_budget_us=budget_us if explain_p95 else None, cost_us=cost_us)
+            trace, n, w, budget_us=budget_us, explain_p95=explain_p95,
+            warmup_requests=warmup_requests, cost_us=cost_us)
         row = {**asdict(result), **details}
         rows.append(row)
         if p95_us <= budget_us:
@@ -156,6 +173,9 @@ def sweep(trace: list[Request], size: int | list[int], waits: list[int], budget:
     best = min(eligible, key=lambda item: item[0])[1] if eligible else None
     report = {"requests": len(trace), "budget_ms": budget, "results": rows,
               "best": dict(best) if best else None}
+    if warmup_requests is not None:
+        report["warmup_requests"] = warmup_requests
+        report["window_requests"] = len(trace) - warmup_requests
     if cost_us is not None:
         report["cost_us"] = {"per_batch": cost_us[0], "per_padded_token": cost_us[1]}
     return report
@@ -212,6 +232,15 @@ def print_report(report: dict) -> None:
               f"{r['p95_ms']:9.3f} {r['requests_per_s']:8.1f} {r['padding_pct']:8.1f}%")
     print("* highest throughput within budget" if report["best"]
           else "No configuration met this latency budget.")
+    if "warmup_requests" in report:
+        print(f"\nAfter {report['warmup_requests']} warmup requests "
+              f"({report['window_requests']} measured; does not affect * or full-trace results)")
+        print("  cap   wait    p95 ms  over budget")
+        for r in report["results"]:
+            window = r["window"]
+            ms, us = divmod(window["p95_us"], 1000)
+            print(f"{r['size']:5} {r['wait_ms']:5}ms {ms:5}.{us:03} "
+                  f"{window['requests_over_budget']:12}")
     if "p95_request" in report["results"][0]:
         print("\np95 request per policy (times in ms; same p95 counts exact latency "
               "matches, including shown request.)")
@@ -241,6 +270,8 @@ def main() -> None:
                         help="assumed positive integer microseconds per batch and per padded token")
     parser.add_argument("--explain-p95", action="store_true",
                         help="show the p95 request, count over budget and maximum overrun per policy")
+    parser.add_argument("--warmup-requests", type=int, metavar="N",
+                        help="also report latency after the first N requests (replay all requests)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.budget <= 0:
@@ -250,7 +281,8 @@ def main() -> None:
 
         def run(requests: list[Request]) -> dict:
             return sweep(requests, args.size, args.wait, args.budget,
-                         explain_p95=args.explain_p95, cost_us=args.cost_us)
+                         explain_p95=args.explain_p95, cost_us=args.cost_us,
+                         warmup_requests=args.warmup_requests)
 
         if args.spacing_scale is None:
             report = run(trace)

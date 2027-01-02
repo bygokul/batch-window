@@ -92,6 +92,70 @@ if more than 5% of all requests exceed the budget during overload, full-trace
 p95 stays over budget even after the queue clears. Compare policies within
 the same arrival schedule, not throughput across these two schedules.
 
+## Keep the history when measuring a window
+
+If you export a slice of a busy trace, a replay of that slice omits
+any backlog carried into it. Every replay starts with an empty queue, so include
+history starting at a known idle point when possible. Use
+`--warmup-requests N` to replay the entire input but also report latency for
+the rows **after** the first N requests.
+
+For a file containing ten eight-request bursts of history followed by
+twenty measured bursts:
+
+```sh
+python3 batch_window.py trace.csv --size 8,2 --wait 0 --budget 100 --warmup-requests 80
+```
+
+With the mixed example, construct three inputs with identical measured
+arrivals and token counts. Replay the window alone, with ten preceding
+bursts at 12 ms spacing, and with those preceding bursts spread 24 ms apart.
+
+```sh
+python3 - <<'PYCODE'
+from pathlib import Path
+from batch_window import Request, print_report, read_trace, sweep
+
+trace = read_trace(Path("examples/mixed.csv"))
+window = [Request(r.at_ms + offset, r.tokens)
+          for offset in (240, 360) for r in trace]
+dense = [Request(r.at_ms + 120, r.tokens) for r in trace]
+slow = [Request(r.at_ms + 12 * (i // 8), r.tokens) for i, r in enumerate(trace)]
+for label, rows, n in (("window alone", window, 0),
+                       ("dense history", dense + window, 80),
+                       ("slower history", slow + window, 80)):
+    print(label)
+    print_report(sweep(rows, size=[8, 2], waits=[0], budget=100, warmup_requests=n))
+PYCODE
+```
+
+| Cap 2, zero wait | Window p95 | Window requests over 100 ms |
+| --- | ---: | ---: |
+| Window alone | 73.272 ms | 0 of 160 |
+| Dense history | 108.152 ms | 28 of 160 |
+| Slower history | 73.272 ms | 0 of 160 |
+
+With the dense history, the worker finishes the preceding requests 34.880 ms
+after the first measured arrival, and cap 2 stays overloaded. With the slower
+history, cap 2 finishes before that arrival and matches the window-alone
+latencies. This is a finite simulated trace; a cold-window pass does not
+establish sustainable capacity.
+
+The main table and star still use the **full trace**, as do the detailed
+`--explain-p95` fields. The extra window table is advisory. For example,
+with a 107 ms budget on the dense history input, cap 2's full-trace p95
+(106.664 ms) qualifies even though the window p95 (108.152 ms) exceeds it.
+
+`--warmup-requests` accepts a nonnegative integer smaller than the number of
+rows. Zero reports the entire trace again. The boundary counts data rows in
+arrival order, even inside a batch or between tied arrivals, and stays the
+same under `--spacing-scale`. With `--json`, each report includes
+`warmup_requests`, `window_requests` and a `window` object on each policy
+(and the winning policy if any) with integer `p95_us` and
+`requests_over_budget`. Compare `p95_us` to `1000 * budget_ms` for an
+exact eligibility check in the window. Text displays milliseconds. Omitting
+the flag leaves the existing output unchanged.
+
 ## How much does the assumed cost matter?
 
 Repeat the quickstart with the same arrivals, token counts, policies and budget.

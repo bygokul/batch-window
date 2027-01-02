@@ -588,5 +588,101 @@ class CostModelTests(unittest.TestCase):
                 self.assertNotIn("Traceback", done.stderr)
 
 
+class WarmupTests(unittest.TestCase):
+    @staticmethod
+    def row(report, cap, wait):
+        return next(r for r in report["results"] if (r["size"], r["wait_ms"]) == (cap, wait))
+
+    def test_suffix_slices_arrival_order_before_sorting(self):
+        trace = [Request(0, 1000), Request(100, 1)]
+        report = sweep(trace, 1, [0], 4, warmup_requests=1)
+        self.assertEqual((report["warmup_requests"], report["window_requests"]), (1, 1))
+        self.assertEqual(report["results"][0]["window"],
+                         {"p95_us": 2003, "requests_over_budget": 0})
+        self.assertIsNone(report["best"])  # Full trace still fails.
+
+    def test_split_batch_retains_prefix_and_inclusive_budget(self):
+        trace = [Request(0, 100), Request(0, 1), Request(100, 1)]
+        report = sweep(trace, 2, [5], 103, cost_us=(1000, 1000), warmup_requests=1,
+                       explain_p95=True)
+        row = self.row(report, 2, 5)
+        self.assertEqual(row["window"], {"p95_us": 201000, "requests_over_budget": 1})
+        self.assertEqual(row["p95_request"]["position"], 2)
+        self.assertEqual(row["requests_over_budget"], 2)
+
+    def test_window_does_not_change_full_trace_selection(self):
+        trace = [Request(0, 200), Request(300, 1)]
+        old = sweep(trace, 1, [0], 100, cost_us=(1000, 1000))
+        new = sweep(trace, 1, [0], 100, cost_us=(1000, 1000), warmup_requests=1)
+        self.assertIsNone(new["best"])
+        self.assertEqual(new["results"][0]["window"], {"p95_us": 2000, "requests_over_budget": 0})
+        new.pop("warmup_requests")
+        new.pop("window_requests")
+        new["results"][0].pop("window")
+        self.assertEqual(old, new)
+
+    def test_full_trace_can_qualify_when_window_fails(self):
+        trace = [Request(i * 10, 1) for i in range(19)] + [Request(190, 4001)]
+        report = sweep(trace, 1, [0], 5, cost_us=(1000, 1), warmup_requests=19)
+        self.assertEqual(report["best"]["p95_ms"], 1.001)
+        self.assertEqual(report["best"]["window"], {"p95_us": 5001, "requests_over_budget": 1})
+
+    def test_nearest_rank_and_explicit_zero(self):
+        trace = [Request(i * 10, 4000) for i in range(20)] + [Request(200, 4001)]
+        for warmup, want in ((0, 5000), (1, 5000), (2, 5001), (20, 5001)):
+            with self.subTest(warmup=warmup):
+                report = sweep(trace, 1, [0], 5, cost_us=(1000, 1),
+                               warmup_requests=warmup, explain_p95=True)
+                row = report["results"][0]
+                self.assertEqual(row["window"], {"p95_us": want, "requests_over_budget": 1})
+                self.assertEqual(row["p95_ms"], 5.0)
+                self.assertEqual(report["best"]["window"], row["window"])
+        report = sweep([Request(0, 1), Request(0, 1)], 1, [0], 3, warmup_requests=1)
+        self.assertEqual(report["results"][0]["window"], {"p95_us": 4006, "requests_over_budget": 1})
+
+    def test_window_integer_p95_preserves_budget_boundary(self):
+        budget = 10**14
+        trace = [Request(0, 1), Request(1, budget * 1000)]
+        report = sweep(trace, 1, [0], budget, cost_us=(1, 1), warmup_requests=1)
+        self.assertEqual(report["results"][0]["window"],
+                         {"p95_us": budget * 1000 + 1, "requests_over_budget": 1})
+
+    def test_invalid_warmup_count(self):
+        trace = [Request(0, 1), Request(1, 1)]
+        for count in (-1, 2, 3, True, 1.0, "1"):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "warmup"):
+                sweep(trace, 1, [0], 100, warmup_requests=count)
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            sweep([], 1, [0], 100, warmup_requests=0)
+
+    def test_cli_window_spacing_cost_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.csv"
+            path.write_text("at_ms,tokens\n0,1\n1,1\n", encoding="utf-8")
+            cmd = [sys.executable, str(HERE / "batch_window.py"), str(path),
+                   "--size", "2", "--wait", "1", "--budget", "3"]
+            def run(*flags):
+                return subprocess.run([*cmd, *flags], text=True, capture_output=True)
+
+            result = run("--spacing-scale", "1,2", "--cost-us", "1000,1", "--warmup-requests", "1",
+                         "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            scenarios = json.loads(result.stdout)["scenarios"]
+            self.assertEqual([s["window_requests"] for s in scenarios], [1, 1])
+            self.assertEqual([self.row(s, 2, 1)["window"]["p95_us"] for s in scenarios],
+                             [1002, 2001])
+            text = run("--warmup-requests", "1", "--explain-p95")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("does not affect *", text.stdout)
+            window_text = text.stdout.split("After 1 warmup requests", 1)[1].split("p95 request", 1)[0]
+            self.assertIn("    1     0ms     3.006            1", window_text)
+            for bad in ("-1", "2", "3", "1.0", "true"):
+                with self.subTest(bad=bad):
+                    invalid = run("--warmup-requests", bad)
+                    self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
+                    self.assertIn("error:", invalid.stderr)
+                    self.assertNotIn("Traceback", invalid.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
